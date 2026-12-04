@@ -1,7 +1,8 @@
 //! The Wii course build steps: textures to BNTX, the course model to BFRES, and KMP reports.
 
 use crate::bfres_writer::{self, Donor, Part};
-use crate::{brres, bntx_writer, kmp};
+use crate::phive_writer::{self, CollisionTri};
+use crate::{bntx_writer, brres, kcl, kmp};
 use mkwtrack::byml::{self, Byml};
 use mkwtrack::io::{compress, read_file};
 use serde_json::json;
@@ -36,6 +37,13 @@ fn write_bntx(path: &Path, name: &str, t: &brres::Texture, rgba: &[u8], srgb: bo
     Ok(raw.len())
 }
 
+fn write_mask_bntx(path: &Path, name: &str, t: &brres::Texture, rgba: &[u8]) -> Result<usize> {
+    // Shipped cutout masks (`*_Msk.bntx.zs`) replicate R across R/G/B/A (`[2, 2, 2, 2]`).
+    let raw = bntx_writer::build_with_channels(name, t.width as usize, t.height as usize, rgba, false, [2, 2, 2, 2]);
+    write_maybe_zs(path, &raw)?;
+    Ok(raw.len())
+}
+
 /// `textures OUT_MOD_DIR BRRES...`: every TEX0 to `Tex/Stage_CoconutMall_<name>_Alb.bntx.zs`,
 /// plus a `_Msk` texture holding the alpha of each texture that has any, for cutout materials,
 /// and `Tex/manifest.json` mapping Wii names to Switch ones.
@@ -60,7 +68,7 @@ pub fn textures(args: &[String]) -> Result<()> {
             if tex.has_alpha {
                 let mask: Vec<u8> = tex.rgba.chunks_exact(4).flat_map(|p| [p[3]; 4]).collect();
                 let mask_name = switch_tex_name(&wii_name, "Msk");
-                total_raw += write_bntx(&tex_dir.join(format!("{mask_name}.bntx.zs")), &mask_name, &tex, &mask, false, false)?;
+                total_raw += write_mask_bntx(&tex_dir.join(format!("{mask_name}.bntx.zs")), &mask_name, &tex, &mask)?;
             }
             let entry = json!({
                 "file": format!("Tex/{sw}.bntx.zs"),
@@ -80,7 +88,7 @@ pub fn textures(args: &[String]) -> Result<()> {
 }
 
 const MODEL_USAGE: &str = "usage: prop-actor model COURSE.brres OUT.bfres.zs FILE_NAME MODEL_NAME [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] \
-[--kmp COURSE.kmp] [--romfs ROMFS] [--donor MODEL] [--material NAME] [--cutout-material NAME]";
+[--kmp COURSE.kmp] [--skybox VRCORN.brres] [--romfs ROMFS] [--donor MODEL] [--material NAME] [--cutout-material NAME]";
 
 /// `model COURSE.brres OUT.bfres.zs FILE_NAME MODEL_NAME [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] [options]`
 ///
@@ -95,6 +103,7 @@ const MODEL_USAGE: &str = "usage: prop-actor model COURSE.brres OUT.bfres.zs FIL
 pub fn model(args: &[String]) -> Result<()> {
     let home = PathBuf::from(env::var("HOME")?);
     let mut kmp_path = None;
+    let mut skybox_path = None;
     let mut romfs = home.join("Games/MKW Dump/updates/917504/romfs");
     let mut donor_model = "CmnObj_BridgeRailroadWL000".to_string();
     let mut material = "Mt_WoodFloor_00".to_string();
@@ -109,6 +118,7 @@ pub fn model(args: &[String]) -> Result<()> {
         let v = it.next().ok_or(MODEL_USAGE)?.clone();
         match a.as_str() {
             "--kmp" => kmp_path = Some(v),
+            "--skybox" => skybox_path = Some(v),
             "--romfs" => romfs = v.into(),
             "--donor" => donor_model = v,
             "--material" => material = v,
@@ -183,10 +193,145 @@ pub fn model(args: &[String]) -> Result<()> {
             });
         }
     }
+    if let Some(sb_path) = &skybox_path {
+        let anchor_pos = match &anchor {
+            Some(a) => [a[0], a[1], a[2]],
+            None => [0.0; 3],
+        };
+        let cx = anchor_pos[0];
+        let cz = anchor_pos[2];
+        let base_y = anchor_pos[1] - 120.0;
+        let sky_scale = 0.35;
+        let sky = brres::load(&fs::read(sb_path)?).map_err(|e| format!("{sb_path}: {e}"))?;
+        for m in &sky.models {
+            for (k, d) in m.draws.iter().enumerate() {
+                let obj = m.objects.get(d.obj_id as usize).ok_or_else(|| format!("{}: no object {}", m.name, d.obj_id))?;
+                let mat = m.materials.get(d.mat_id as usize).ok_or_else(|| format!("{}: no material {}", m.name, d.mat_id))?;
+                if obj.indices.is_empty() {
+                    continue;
+                }
+                let mut textures = BTreeMap::new();
+                if let Some(t) = mat.textures.first() {
+                    textures.insert("_a0".to_string(), switch_tex_name(t, "Alb"));
+                }
+                let positions: Vec<[f64; 3]> = obj
+                    .positions
+                    .iter()
+                    .map(|&p| {
+                        let (x, z) = (p[0] * sky_scale, p[2] * sky_scale);
+                        let (rx, rz) = (c * x + s * z, -s * x + c * z);
+                        [cx + rx, base_y + p[1] * sky_scale, cz + rz]
+                    })
+                    .collect();
+                parts.push(Part {
+                    name: format!("sky_{}_{k}_{}", m.name, obj.name),
+                    material: format!("sky_{}_{k}", mat.name),
+                    donor_material: material.clone(),
+                    textures,
+                    positions,
+                    normals: obj.normals.iter().map(|&n| turn(n)).collect(),
+                    uvs: obj.uvs.clone(),
+                    indices: obj.indices.clone(),
+                });
+            }
+        }
+    }
     let raw = bfres_writer::build(file_name, model_name, &parts, &donor)?;
     write_maybe_zs(Path::new(out), &raw)?;
     let verts: usize = parts.iter().map(|p| p.positions.len()).sum();
     println!("wrote {out}: {} parts, {verts} vertices, {} bytes before zstd", parts.len(), raw.len());
+    Ok(())
+}
+
+const COLLISION_USAGE: &str = "usage: prop-actor collision COURSE.kcl OUT.bphsh.zs [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] \
+[--kmp COURSE.kmp] [--donor DONOR.bphsh.zs]";
+
+/// `collision COURSE.kcl OUT.bphsh.zs [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] [--kmp COURSE.kmp] [--donor DONOR.bphsh.zs]`
+///
+/// Convert a Mario Kart Wii KCL file into a Switch 2 `.bphsh[.zs]` Phive `hknpMeshShape` using
+/// the exact same scale, KMP start-point anchor and yaw transform as `model`.
+pub fn collision(args: &[String]) -> Result<()> {
+    let home = PathBuf::from(env::var("HOME")?);
+    let mut kmp_path = None;
+    let mut donor_path = home.join("Games/GBAPeachCircuit/romfs/Phive/Shape/Dcc/CmnObj_CTrkPart000_A.Nin_Ounce_NVN2.bphsh.zs");
+    let mut pos = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if !a.starts_with("--") {
+            pos.push(a.as_str());
+            continue;
+        }
+        let v = it.next().ok_or(COLLISION_USAGE)?.clone();
+        match a.as_str() {
+            "--kmp" => kmp_path = Some(v),
+            "--donor" => donor_path = v.into(),
+            _ => return Err(format!("unknown option {a}\n{COLLISION_USAGE}").into()),
+        }
+    }
+    let [src, out, rest @ ..] = &pos[..] else { return Err(COLLISION_USAGE.into()) };
+    let anchor: Option<Vec<f64>> = match rest.len() {
+        0 => None,
+        4 => Some(rest.iter().map(|v| v.parse()).collect::<std::result::Result<_, _>>()?),
+        _ => return Err(COLLISION_USAGE.into()),
+    };
+
+    let origin = match &kmp_path {
+        Some(p) => kmp::parse(&fs::read(p)?)?.start().ok_or(format!("{p} has no KTPT start point"))?,
+        None => [0.0; 3],
+    };
+    let yaw = anchor.as_ref().map_or(0.0, |a| a[3].to_radians());
+    let (c, s) = (yaw.cos(), yaw.sin());
+    let place = |p: [f64; 3]| {
+        let [x, y, z] = [0, 1, 2].map(|i| (p[i] - origin[i]) * SCALE[i]);
+        let (x, z) = (c * x + s * z, -s * x + c * z);
+        match &anchor {
+            Some(a) => [x + a[0], y + a[1], z + a[2]],
+            None => [x, y, z],
+        }
+    };
+
+    let kcl_tris = kcl::parse(&fs::read(src)?)?;
+    let mut tris = Vec::with_capacity(kcl_tris.len());
+    let (mut n_road, mut n_off, mut n_wall, mut n_skip) = (0usize, 0usize, 0usize, 0usize);
+    let mut start_floor_y: Option<f64> = None;
+    for t in &kcl_tris {
+        let tag = match kcl::classify(t.flag) {
+            Some(kcl::Surface::Road) => {
+                n_road += 1;
+                0
+            }
+            Some(kcl::Surface::OffRoad) => {
+                n_off += 1;
+                1
+            }
+            Some(kcl::Surface::Wall) => {
+                n_wall += 1;
+                2
+            }
+            None => {
+                n_skip += 1;
+                continue;
+            }
+        };
+        let v = [place(t.v[0]), place(t.v[1]), place(t.v[2])];
+        if tag == 0 {
+            let cx = (v[0][0] + v[1][0] + v[2][0]) / 3.0;
+            let cz = (v[0][2] + v[1][2] + v[2][2]) / 3.0;
+            let cy = (v[0][1] + v[1][1] + v[2][1]) / 3.0;
+            if cx.abs() < 15.0 && cz.abs() < 15.0 {
+                start_floor_y = Some(start_floor_y.map_or(cy, |cur| cur.min(cy)));
+            }
+        }
+        tris.push(CollisionTri { v, tag });
+    }
+    let donor_raw = read_file(&donor_path)?;
+    let raw = phive_writer::build_bphsh(&donor_raw, &tris)?;
+    write_maybe_zs(Path::new(out), &raw)?;
+    println!(
+        "wrote {out}: {} tris (road={n_road} offroad={n_off} wall={n_wall} skipped={n_skip}), {} bytes before zstd, start floor y={start_floor_y:?}",
+        tris.len(),
+        raw.len()
+    );
     Ok(())
 }
 

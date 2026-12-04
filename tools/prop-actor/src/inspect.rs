@@ -284,6 +284,28 @@ pub fn inspect_brres(path: &Path) -> Result<()> {
             }
         }
     }
+    if let Ok(br) = crate::brres::load(&d) {
+        for m in &br.models {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            let mut nv = 0;
+            let mut nt = 0;
+            for o in &m.objects {
+                nv += o.positions.len();
+                nt += o.indices.len() / 3;
+                for p in &o.positions {
+                    for a in 0..3 {
+                        lo[a] = lo[a].min(p[a]);
+                        hi[a] = hi[a].max(p[a]);
+                    }
+                }
+            }
+            println!("  parsed MDL0 {:?}: objs={} verts={} tris={} min={lo:?} max={hi:?}", m.name, m.objects.len(), nv, nt);
+            for mat in &m.materials {
+                println!("    mat {:?}: cutout={} texs={:?}", mat.name, mat.cutout, mat.textures);
+            }
+        }
+    }
     if let Some(&off) = folders.get("Textures(NW4R)") {
         let texs = brres_group(&d, off);
         let mut fmts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -310,8 +332,254 @@ pub fn inspect_brres(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `inspect <romfs_base> <romfs_update> <wii_dir>` (or one `.bfres[.zs]` / `.bntx[.zs]` / `.brres` file).
+pub fn inspect_phive(path: &Path) -> Result<()> {
+    let d = read_file(path)?;
+    println!("=== PHIVE: {} ({} bytes) ===", path.display(), d.len());
+    let ph = mkwtrack::phive::Phive::parse(&d)?;
+    println!("sections: {}", ph.sections.len());
+    for (i, sec) in ph.sections.iter().enumerate() {
+        let is_tag0 = sec.len() >= 8 && &sec[4..8] == b"TAG0";
+        println!("  sec[{i}]: {} bytes{}", sec.len(), if is_tag0 { " (TAG0)" } else { "" });
+        if !is_tag0 && sec.len() <= 256 {
+            let hex: Vec<String> = sec.iter().take(64).map(|b| format!("{b:02x}")).collect();
+            println!("    hex: {}", hex.join(" "));
+        }
+        if is_tag0 {
+            let tag = mkwtrack::hktag::Tagfile::parse(sec)?;
+            println!("    tagfile: data={} bytes, types={}, items={}", tag.data.len(), tag.types.len(), tag.items.len());
+            for (idx, it) in tag.items.iter().enumerate().skip(1) {
+                if idx > 10 && idx + 5 < tag.items.len() {
+                    if idx == 11 {
+                        println!("    ... ({} items omitted)", tag.items.len() - 16);
+                    }
+                    continue;
+                }
+                let ty = &tag.types[it.ty];
+                println!(
+                    "    item[{idx}]: kind={:#x} off={:#x} count={} size={} ty={}",
+                    it.kind,
+                    it.offset,
+                    it.count,
+                    tag.size_of(it.ty),
+                    ty.name,
+                );
+            }
+            for (ti, ty) in tag.types.iter().enumerate().skip(1) {
+                if ty.members.is_empty() {
+                    continue;
+                }
+                let parent_name = if ty.parent != 0 { tag.types[ty.parent].name.as_str() } else { "-" };
+                println!("    type[{ti}] {} (parent={}, size={:?}):", ty.name, parent_name, ty.size);
+                for m in &ty.members {
+                    println!("      +{:#04x} {}: {}", m.offset, m.name, tag.types[m.ty].name);
+                }
+            }
+            if let Some(root) = tag.items.get(1) {
+                if tag.types[root.ty].name == "hknpMeshShape" {
+                    let o = root.offset;
+                    let hex: Vec<String> = tag.data[o..o + tag.size_of(root.ty).min(256)]
+                        .chunks(16)
+                        .enumerate()
+                        .map(|(r, c)| {
+                            let b: Vec<String> = c.iter().map(|x| format!("{x:02x}")).collect();
+                            format!("      +{:#04x}: {}", r * 16, b.join(" "))
+                        })
+                        .collect();
+                    println!("    hknpMeshShape raw:\n{}", hex.join("\n"));
+                    if let Ok((gs_off, gs_ty)) = tag.field(root.ty, &["geometrySections"]) {
+                        let (start, count) = tag.rel_view(o + gs_off)?;
+                        println!("    geometrySections: start={start:#x} count={count} field_ty={}", tag.types[gs_ty].name);
+                        for gsi in 0..count.min(3) {
+                            let gs_item_ty = tag.types[gs_ty].args.first().map_or(0, |a| a.1);
+                            let gs_sz = tag.size_of(gs_item_ty);
+                            let gs = start + gsi * gs_sz;
+                            println!("    GeometrySection[{gsi}] (size={gs_sz}):");
+                            if let Ok((bvh_off, _)) = tag.member(gs_item_ty, "sectionBvh") {
+                                let (bs, bn) = tag.rel_view(gs + bvh_off)?;
+                                println!("      sectionBvh: start={bs:#x} count={bn}");
+                                for k in 0..bn.min(4) {
+                                    let no = bs + k * 28;
+                                    let hex: Vec<String> = tag.data[no..no + 28].iter().map(|b| format!("{b:02x}")).collect();
+                                    println!("        node[{k}]: {}", hex.join(" "));
+                                }
+                            }
+                            if let Ok((pr_off, _)) = tag.member(gs_item_ty, "primitives") {
+                                let (ps, pn) = tag.rel_view(gs + pr_off)?;
+                                print!("      primitives: start={ps:#x} count={pn}: ");
+                                for k in 0..pn.min(8) {
+                                    print!("{:?} ", &tag.data[ps + k * 4..ps + k * 4 + 4]);
+                                }
+                                println!();
+                            }
+                            if let Ok((vb_off, _)) = tag.member(gs_item_ty, "vertexBuffer") {
+                                let (vs, vn) = tag.rel_view(gs + vb_off)?;
+                                let so_off = tag.member(gs_item_ty, "sectionOffset")?.0;
+                                let so = [tag.i32(gs + so_off)?, tag.i32(gs + so_off + 4)?, tag.i32(gs + so_off + 8)?];
+                                println!("      vertexBuffer: start={vs:#x} count={vn} (so={so:?})");
+                                for k in 0..(vn / 6).min(6) {
+                                    let vo = vs + k * 6;
+                                    let q = [tag.u16(vo)?, tag.u16(vo + 2)?, tag.u16(vo + 4)?];
+                                    let w = [0, 1, 2].map(|a| (so[a] as f64 + q[a] as f64) / 512.0);
+                                    println!("        v[{k}]: q={q:?} -> [{:.3}, {:.3}, {:.3}]", w[0], w[1], w[2]);
+                                }
+                            }
+                            if let Ok((ib_off, _)) = tag.member(gs_item_ty, "interiorPrimitiveBitField") {
+                                let (is, in_) = tag.rel_view(gs + ib_off)?;
+                                println!("      interiorPrimitiveBitField: start={is:#x} count={in_} bytes={:02x?}", &tag.data[is..is + in_.min(8)]);
+                            }
+                            if let Ok((bs_off, _)) = tag.member(gs_item_ty, "bitScale8Inv") {
+                                println!("      bitScale8Inv={:?}", tag.f32s::<3>(gs + bs_off)?);
+                            }
+                            if let Ok((bo_off, _)) = tag.member(gs_item_ty, "bitOffset") {
+                                println!(
+                                    "      bitOffset=[{}, {}, {}]",
+                                    tag.u16(gs + bo_off)? as i16,
+                                    tag.u16(gs + bo_off + 2)? as i16,
+                                    tag.u16(gs + bo_off + 4)? as i16,
+                                );
+                            }
+                        }
+                        if count > 0 {
+                            if let Ok((st_off, _)) = tag.member(root.ty, "shapeTagTable") {
+                                let (ss, sn) = tag.rel_view(o + st_off)?;
+                                println!("    shapeTagTable: start={ss:#x} count={sn}");
+                                for k in 0..sn {
+                                    if k >= 5 && k + 5 < sn {
+                                        continue;
+                                    }
+                                    let e = ss + k * 8;
+                                    let key = tag.u32(e)?;
+                                    println!("      [{k}] key={key:#x} (>>9={} prim={}) tag={}", key >> 9, (key & 0x1FF) >> 1, tag.u16(e + 4)?);
+                                }
+                            }
+                            let gs_item_ty = tag.types[gs_ty].args.first().map_or(0, |a| a.1);
+                            let gs_sz = tag.size_of(gs_item_ty);
+                            let mut seen_pn = std::collections::BTreeSet::new();
+                            let pr_off = tag.member(gs_item_ty, "primitives")?.0;
+                            let bvh_off = tag.member(gs_item_ty, "sectionBvh")?.0;
+                            for gsi in 0..count {
+                                let gs = start + gsi * gs_sz;
+                                let (_, pn) = tag.rel_view(gs + pr_off)?;
+                                if seen_pn.insert(pn) {
+                                    let (bs, bn) = tag.rel_view(gs + bvh_off)?;
+                                    let mut nodes = vec![];
+                                    for k in 0..bn.min(4) {
+                                        let no = bs + k * 28;
+                                        nodes.push(format!("{:02x?}", &tag.data[no + 24..no + 28]));
+                                    }
+                                    println!("    prim_count={pn} example sec[{gsi}]: bvh_cnt={bn} data={nodes:?}");
+                                }
+                            }
+                            if let Ok((tl_off, _)) = tag.field(root.ty, &["topLevelTree", "nodes"]) {
+                                let (ts, tn) = tag.rel_array(o + tl_off)?;
+                                println!("    topLevelTree: start={ts:#x} count={tn}");
+                                for k in 0..tn.min(3) {
+                                    let no = ts + k * 128;
+                                    let lx = tag.f32s::<4>(no)?;
+                                    let hx = tag.f32s::<4>(no + 16)?;
+                                    let ly = tag.f32s::<4>(no + 32)?;
+                                    let hy = tag.f32s::<4>(no + 48)?;
+                                    let lz = tag.f32s::<4>(no + 64)?;
+                                    let hz = tag.f32s::<4>(no + 80)?;
+                                    let data = [tag.u32(no + 96)?, tag.u32(no + 100)?, tag.u32(no + 104)?, tag.u32(no + 108)?];
+                                    let flags = tag.u8(no + 0x74)?;
+                                    let depth = tag.u8(no + 0x75)?;
+                                    let parent = tag.u32(no + 0x78)?;
+                                    let leaves = tag.u32(no + 0x7c)?;
+                                    println!("      tl[{k}]: flags={flags:#x} depth={depth} parent={parent} leaves={leaves} data={data:?}");
+                                    println!("        x=[{lx:?}..{hx:?}] y=[{ly:?}..{hy:?}] z=[{lz:?}..{hz:?}]");
+                                }
+                            }
+                        }
+                    }
+                    if let Ok((pm_off, _)) = tag.member(root.ty, "primitiveMapping") {
+                        println!("    primitiveMapping ptr={:?}", tag.rel_ptr(o + pm_off)?);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn inspect_byml(path: &Path) -> Result<()> {
+    let d = read_file(path)?;
+    let (root, ver) = mkwtrack::byml::from_bytes(&d)?;
+    println!("=== BYML: {} (v{ver}, {} bytes) ===", path.display(), d.len());
+    if let mkwtrack::byml::Byml::Map(m) = &root {
+        let keys: Vec<_> = m.keys().collect();
+        println!("top keys: {keys:?}");
+        if let Some(mkwtrack::byml::Byml::Array(actors)) = m.get("Actors") {
+            let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
+            for a in actors {
+                *by_name.entry(a.str_or("Name", "?").to_string()).or_default() += 1;
+            }
+            println!("Actors: {} total, {} unique names", actors.len(), by_name.len());
+            for (k, v) in &by_name {
+                if k.contains("Start") || k.contains("Area") || k.contains("System") || k.contains("CTrk") || k.contains("ItemBox") || k.contains("Rescue") || k.contains("Valley") || by_name.len() <= 30 {
+                    println!("  {v:4} x {k}");
+                }
+            }
+            for k in ["StartPosition", "Area_CourseAreaCube", "System_CoursePoint", "SystemObj_RescueArea_00", "SystemObj_ValleyArea_00", "CmnObj_CTrkPart000_A_00"] {
+                if let Some(a) = actors.iter().find(|a| a.str_or("Name", "") == k) {
+                    println!("  sample {k}: {}", serde_json::to_string(&mkwtrack::typedjson::to_json(a))?);
+                }
+            }
+            let starts: Vec<_> = actors.iter().filter(|a| a.str_or("Name", "") == "StartPosition").collect();
+            if !starts.is_empty() {
+                println!("  StartPositions ({}):", starts.len());
+                for (i, s) in starts.iter().enumerate().take(6) {
+                    println!("    [{i}] T={:?} R={:?} Dyn={:?}", s.get("Translate"), s.get("Rotate"), s.get("Dynamic"));
+                }
+            }
+        }
+        if let Some(mkwtrack::byml::Byml::Array(rails)) = m.get("Rails") {
+            println!("Rails: {}", rails.len());
+            for r in rails.iter().take(6) {
+                let pts = r.array("Points");
+                let first = pts.first().and_then(|p| p.get("Translation"));
+                let last_links = pts.last().map(|p| p.array("Links").len()).unwrap_or(0);
+                println!(
+                    "  rail {:?} closed={:?} pts={} last_links={} first={first:?}",
+                    r.str_or("Name", ""),
+                    r.get("IsClosed"),
+                    pts.len(),
+                    last_links,
+                );
+            }
+            if let Some(r) = rails.iter().find(|r| r.str_or("Name", "") == "LapPathGraph") {
+                if let Some(p0) = r.array("Points").first() {
+                    println!("  LapPathGraph pt[0]: {}", serde_json::to_string(&mkwtrack::typedjson::to_json(p0))?);
+                }
+            }
+        }
+        if let Some(c) = m.get("Collects") {
+            println!("Collects: {c:?}");
+        }
+    }
+    Ok(())
+}
+
+pub fn inspect_sarc(path: &Path, filter: &str) -> Result<()> {
+    let d = read_file(path)?;
+    let files = mkwtrack::sarc::read(&d)?;
+    println!("=== SARC: {} ({} files, filter={filter:?}) ===", path.display(), files.len());
+    for (name, data) in &files {
+        if name.contains(filter) {
+            let (root, _) = mkwtrack::byml::from_bytes(data)?;
+            println!("  {name}: {}", serde_json::to_string(&mkwtrack::typedjson::to_json(&root))?);
+        }
+    }
+    Ok(())
+}
+
+/// `inspect <romfs_base> <romfs_update> <wii_dir>` (or one file, or `<file.sarc.zs> <filter>`).
 pub fn inspect(args: &[String]) -> Result<()> {
+    if let [sarc_path, filter] = args {
+        if sarc_path.contains(".sarc") {
+            return inspect_sarc(Path::new(sarc_path), filter);
+        }
+    }
     if let [single] = args {
         let p = Path::new(single);
         if single.ends_with(".brres") {
@@ -319,6 +587,12 @@ pub fn inspect(args: &[String]) -> Result<()> {
         }
         if single.contains(".bntx") {
             return inspect_bntx(p);
+        }
+        if single.contains(".bphsh") || single.contains(".bphsc") {
+            return inspect_phive(p);
+        }
+        if single.contains(".byml") || single.contains(".bgyml") {
+            return inspect_byml(p);
         }
         return inspect_bfres(p);
     }

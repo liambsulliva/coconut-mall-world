@@ -74,6 +74,13 @@ fn downsample(rgba: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
 
 /// The full BNTX file for one texture.
 pub fn build(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, has_alpha: bool) -> Vec<u8> {
+    let channels = if has_alpha { [2, 3, 4, 5] } else { [2, 3, 4, 1] };
+    build_with_channels(name, width, height, rgba, srgb, channels)
+}
+
+/// The full BNTX file for one texture with explicit `BRTI+0x58` channel swizzle
+/// (`0=zero, 1=one, 2=R, 3=G, 4=B, 5=A`).
+pub fn build_with_channels(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, channels: [u8; 4]) -> Vec<u8> {
     assert_eq!(rgba.len(), width * height * 4, "{name}: RGBA size");
     let fmt = if srgb { FMT_R8G8B8A8_SRGB } else { FMT_R8G8B8A8_UNORM };
     let mut mips = vec![(rgba.to_vec(), width, height)];
@@ -185,7 +192,6 @@ pub fn build(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, h
     }
     put_u32(&mut buf, b + 0x50, image_size as u32);
     put_u32(&mut buf, b + 0x54, 0x200);
-    let channels = if has_alpha { [2, 3, 4, 5] } else { [2, 3, 4, 1] };
     put(&mut buf, b + 0x58, &channels);
     buf[b + 0x5C] = 1; // image dimension 2D
     put_u64(&mut buf, b + 0x60, name_str_off as u64);
@@ -257,5 +263,12 @@ mod tests {
         assert_eq!(tex[0].name, "T");
         let img = mkwtrack::bntx::decode(&raw, &tex[0], 4096).expect("decode");
         assert_eq!(img.rgba, rgba);
+    }
+
+    #[test]
+    fn mask_channels_replicate_red() {
+        let raw = build_with_channels("M", 4, 4, &[128; 4 * 4 * 4], false, [2, 2, 2, 2]);
+        let brti = u64_at(&raw, u64_at(&raw, 0x28) as usize) as usize;
+        assert_eq!(&raw[brti + 0x58..brti + 0x5C], &[2, 2, 2, 2]);
     }
 }

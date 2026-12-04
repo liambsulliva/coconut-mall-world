@@ -10,8 +10,10 @@ mod bntx_writer;
 mod brres;
 mod convert;
 mod inspect;
+mod kcl;
 mod kmp;
 mod le;
+mod phive_writer;
 mod resdic;
 mod sarc;
 mod wii_szs;
@@ -55,6 +57,9 @@ struct Args {
     out: PathBuf,
     place: bool,
     physics: bool,
+    strip_race: bool,
+    bphsh: Option<PathBuf>,
+    kmp_path: Option<PathBuf>,
     vanilla_model: Option<String>,
     model_info_from: Option<String>,
 }
@@ -73,14 +78,18 @@ fn parse_args() -> Result<Args> {
         out: PathBuf::from("tmp/prop-actor/mods/CoconutProp"),
         place: true,
         physics: false,
+        strip_race: false,
+        bphsh: None,
+        kmp_path: None,
         vanilla_model: None,
         model_info_from: None,
     };
     let mut it = env::args().skip(1);
     while let Some(flag) = it.next() {
-        if flag == "--no-place" || flag == "--keep-physics" {
+        if flag == "--no-place" || flag == "--keep-physics" || flag == "--strip-race" {
             a.place &= flag != "--no-place";
             a.physics |= flag == "--keep-physics";
+            a.strip_race |= flag == "--strip-race";
             continue;
         }
         let v = it.next().ok_or("missing option value")?;
@@ -101,6 +110,11 @@ fn parse_args() -> Result<Args> {
                 a.rotate = n.get(..3).ok_or("--rotate wants rx,ry,rz (degrees)")?.try_into()?;
             }
             "--out" => a.out = v.into(),
+            "--bphsh" => {
+                a.bphsh = Some(v.into());
+                a.physics = true;
+            }
+            "--kmp" => a.kmp_path = Some(v.into()),
             "--vanilla-model" => a.vanilla_model = Some(v),
             "--model-info-from" => a.model_info_from = Some(v),
             _ => return Err(format!("unknown option {flag}").into()),
@@ -195,6 +209,7 @@ fn main() -> Result<()> {
         Some("unpack") => return wii_szs::unpack(&args[1..]),
         Some("textures") => return convert::textures(&args[1..]),
         Some("model") => return convert::model(&args[1..]),
+        Some("collision") => return convert::collision(&args[1..]),
         Some("kmp") => return convert::kmp_report(&args[1..]),
         Some("scale") => return convert::scale(&args[1..]),
         Some("inspect") => return inspect::inspect(&args[1..]),
@@ -230,8 +245,9 @@ fn main() -> Result<()> {
     if a.physics {
         let shape = |part: &str| format!("Phive/Shape/Dcc/CmnObj_{part}_A.Nin_Ounce_NVN2.bphsh.zs");
         let rel = shape(&a.part);
+        let src = a.bphsh.clone().unwrap_or_else(|| a.template.join(shape(TEMPLATE_PART)));
         fs::create_dir_all(mod_root.join("Phive/Shape/Dcc"))?;
-        fs::copy(a.template.join(shape(TEMPLATE_PART)), mod_root.join(&rel))?;
+        fs::copy(&src, mod_root.join(&rel))?;
         sizes.insert(rel.clone(), (read_file(&mod_root.join(&rel))?.len(), None));
     }
     let (min, max) = (Vec3::from(bounds.min), Vec3::from(bounds.max));
@@ -425,6 +441,9 @@ fn place(a: &Args, actor: &str, template_actor: &str) -> Result<()> {
     let workspace = Workspace { romfs: a.romfs.clone(), mods_root: mods_root.clone() };
     let catalog = Catalog::load(&a.romfs, &mods_root.join("../catalog-cache"), &|line| eprintln!("{line}"))?;
     let mut document = Document::new(workspace.load(&a.course, None)?);
+    if a.strip_race {
+        strip_and_relocate_race(a, &mut document, &catalog)?;
+    }
     let hash = document
         .add_actor(&catalog, "CmnObj_ItemBox000_A_00", a.at, a.rotate[1])
         .ok_or("item box missing from catalog")?;
@@ -482,6 +501,216 @@ fn place(a: &Args, actor: &str, template_actor: &str) -> Result<()> {
         a.rotate[0].to_degrees(),
         a.rotate[1].to_degrees(),
         a.rotate[2].to_degrees()
+    );
+    Ok(())
+}
+
+/// Trace the primary closed enemy loop (`ENPH` -> `ENPT`) in a Wii KMP and resample it uniformly
+/// by arc length into `count` positions starting at the point closest to `start`.
+fn resample_loop(pts: &[[f32; 3]], count: usize, start: Vec3) -> Vec<[f32; 3]> {
+    if pts.is_empty() || count == 0 {
+        return vec![];
+    }
+    let best = pts
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| Vec3::from(**a).distance_squared(start).total_cmp(&Vec3::from(**b).distance_squared(start)))
+        .map_or(0, |(i, _)| i);
+    let mut ordered: Vec<Vec3> = pts[best..].iter().chain(&pts[..best]).map(|&p| Vec3::from(p)).collect();
+    let mut cum = vec![0.0f32; ordered.len() + 1];
+    for i in 0..ordered.len() {
+        let next = ordered[(i + 1) % ordered.len()];
+        cum[i + 1] = cum[i] + ordered[i].distance(next);
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if total <= 1e-4 {
+        return vec![ordered[0].to_array(); count];
+    }
+    ordered.push(ordered[0]);
+    let mut out = Vec::with_capacity(count);
+    for k in 0..count {
+        let d = total * (k as f32) / (count as f32);
+        let idx = cum.partition_point(|&c| c <= d).saturating_sub(1).min(ordered.len() - 2);
+        let seg = (cum[idx + 1] - cum[idx]).max(1e-6);
+        let t = ((d - cum[idx]) / seg).clamp(0.0, 1.0);
+        out.push(ordered[idx].lerp(ordered[idx + 1], t).to_array());
+    }
+    out
+}
+
+fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog) -> Result<()> {
+    let yaw = a.rotate[1];
+    let (cy, sy) = (yaw.cos(), yaw.sin());
+    let rot_y = |x: f32, z: f32| (cy * x + sy * z, -sy * x + cy * z);
+
+    // 1. Strip all non-StartPosition actors from the donor race file.
+    let before = document.actors().len();
+    document.actors_mut().retain(|x| x.str_or("Name", "") == "StartPosition");
+    let stripped = before - document.actors().len();
+
+    // 2. Relocate the 25 StartPosition actors into a flat grid behind `a.at` facing `-Z` (+ yaw).
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for sp in document.actors() {
+        let t = byml::vec3(sp.get("Translate"), [0.0; 3]);
+        max_x = max_x.max(t[0]);
+        min_z = min_z.min(t[2]);
+        max_z = max_z.max(t[2]);
+    }
+    let mid_z = (min_z + max_z) * 0.5;
+    let target_yaw = std::f32::consts::PI + yaw;
+    for sp in document.actors_mut() {
+        let t = byml::vec3(sp.get("Translate"), [0.0; 3]);
+        let fwd = t[0] - max_x; // <= 0 behind front row
+        let lat = t[2] - mid_z; // centered laterally
+        let (rx, rz) = rot_y(-lat, -fwd + 10.0);
+        sp.insert("Translate", Byml::floats(&[a.at.x + rx, a.at.y + 0.05, a.at.z + rz]));
+        sp.insert("Rotate", Byml::floats(&[0.0, target_yaw, 0.0]));
+        sp.remove("SRTHash");
+    }
+
+    // 3. Parse KMP once (if supplied) for the enemy loop and item boxes.
+    let mut kmp_loop: Vec<[f32; 3]> = vec![];
+    let mut item_boxes: Vec<Vec3> = vec![];
+    if let Some(kp) = &a.kmp_path {
+        let parsed = kmp::parse(&fs::read(kp)?)?;
+        let origin = parsed.start().ok_or("KMP has no KTPT start point")?;
+        let to_world = |p: [f64; 3]| -> [f32; 3] {
+            let x = ((p[0] - origin[0]) * convert::SCALE[0]) as f32;
+            let y = ((p[1] - origin[1]) * convert::SCALE[1]) as f32;
+            let z = ((p[2] - origin[2]) * convert::SCALE[2]) as f32;
+            let (rx, rz) = rot_y(x, z);
+            [a.at.x + rx, a.at.y + y, a.at.z + rz]
+        };
+        let enpt = parsed.rows("ENPT");
+        let enph = parsed.rows("ENPH");
+        if !enpt.is_empty() && !enph.is_empty() {
+            let mut visited = BTreeSet::new();
+            let mut group = 0usize;
+            while group < enph.len() && visited.insert(group) {
+                let start = enph[group]["start"][0] as usize;
+                let len = enph[group]["length"][0] as usize;
+                for i in start..(start + len).min(enpt.len()) {
+                    kmp_loop.push(to_world(kmp::vec3(&enpt[i], "pos")));
+                }
+                let next = enph[group]["next"].iter().map(|&v| v as usize).find(|&n| n < enph.len() && n != 255);
+                match next {
+                    Some(n) => group = n,
+                    None => break,
+                }
+            }
+        }
+        // Standard MKWii item box GOBJ id is 101 (0x0065).
+        for row in parsed.rows("GOBJ") {
+            if row["id"][0] as u16 == 101 {
+                let p = to_world(kmp::vec3(row, "pos"));
+                item_boxes.push(Vec3::new(p[0], p[1] + 0.6, p[2]));
+            }
+        }
+    }
+
+    // 4. Keep only the primary LapPathGraph and primary RoutePathGraph; clean PathAdditionalData.
+    let mut kept_lap = false;
+    let mut kept_route = false;
+    let mut kept_rails = vec![];
+    let mut dropped_hashes = vec![];
+    for r in document.root.array("Rails") {
+        let name = r.str_or("Name", "");
+        let keep = match name {
+            "LapPathGraph" if !kept_lap => {
+                kept_lap = true;
+                true
+            }
+            "RoutePathGraph" if !kept_route => {
+                kept_route = true;
+                true
+            }
+            _ => false,
+        };
+        if keep {
+            kept_rails.push(r.clone());
+        } else {
+            for p in r.array("Points") {
+                if let Some(h) = p.u64_of("Hash") {
+                    dropped_hashes.push(h);
+                }
+            }
+        }
+    }
+    for h in dropped_hashes {
+        document.deleted.insert(h);
+    }
+
+    let kept_hashes: BTreeSet<u64> = kept_rails
+        .iter()
+        .flat_map(|r| r.array("Points").iter().filter_map(|p| p.u64_of("Hash")))
+        .collect();
+
+    for r in &mut kept_rails {
+        let is_lap = r.str_or("Name", "") == "LapPathGraph";
+        let pts = r.array_mut("Points");
+        let n = pts.len();
+        let sampled = if !kmp_loop.is_empty() {
+            resample_loop(&kmp_loop, n, a.at)
+        } else {
+            // Rigid fallback if no KMP was passed.
+            pts.iter()
+                .map(|p| {
+                    let t = byml::vec3(p.get("Translation"), [0.0; 3]);
+                    let (rx, rz) = rot_y(-(t[2] - mid_z), -(t[0] - max_x));
+                    [a.at.x + rx, a.at.y + (t[1] - 330.0), a.at.z + rz]
+                })
+                .collect()
+        };
+        let first_hash = pts.first().and_then(|p| p.u64_of("Hash"));
+        for (i, p) in pts.iter_mut().enumerate() {
+            let cur = sampled[i];
+            let next = sampled[(i + 1) % n];
+            let dir_yaw = (next[0] - cur[0]).atan2(next[2] - cur[2]);
+            p.insert("Translation", Byml::floats(&cur));
+            p.insert("Rotate", Byml::floats(&[0.0, dir_yaw, 0.0]));
+            if is_lap {
+                p.insert("RectSize", Byml::floats(&[120.0, 100.0]));
+                p.insert("RectOffset", Byml::floats(&[0.0, 0.0]));
+            }
+            let is_last = i + 1 == n;
+            if let Some(Byml::Array(links)) = p.get_mut("Links") {
+                let template_link = links.first().cloned();
+                links.retain(|l| l.u64_of("Dst").is_some_and(|d| kept_hashes.contains(&d)));
+                // Ensure the last point closes the loop back to point 0 (e.g. RoutePathGraph after dropping branches).
+                if is_last && links.is_empty() {
+                    if let (Some(mut link), Some(dst)) = (template_link, first_hash) {
+                        link.insert("Dst", Byml::U64(dst));
+                        links.push(link);
+                    }
+                }
+            }
+        }
+    }
+    document.root.insert("Rails", Byml::Array(kept_rails));
+
+    // 5. Place Coconut Mall's KMP item boxes.
+    let mut placed_boxes = 0usize;
+    for pos in item_boxes {
+        if let Some(h) = document.add_actor(catalog, "CmnObj_ItemBox000_A_00", pos, 0.0) {
+            if let Some(slot) = document.actors_mut().iter_mut().find(|x| x.u64_of("Hash") == Some(h)) {
+                slot.insert("Translate", Byml::floats(&pos.to_array()));
+                placed_boxes += 1;
+            }
+        }
+    }
+
+    // 6. Reset course AABB around the sky course so it no longer wraps Moo Moo Meadows.
+    if let Some(aabb) = document.root.get_mut("AABB") {
+        aabb.insert("Min", Byml::floats(&[a.at.x - 600.0, a.at.y - 100.0, a.at.z - 1300.0]));
+        aabb.insert("Max", Byml::floats(&[a.at.x + 800.0, a.at.y + 300.0, a.at.z + 300.0]));
+    }
+
+    println!(
+        "strip-race: removed {stripped} donor actors, relocated {} StartPositions, placed {placed_boxes} KMP item boxes, {} KMP loop pts",
+        document.actors().iter().filter(|x| x.str_or("Name", "") == "StartPosition").count(),
+        kmp_loop.len(),
     );
     Ok(())
 }

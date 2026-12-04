@@ -39,16 +39,18 @@ That writes `course_model.brres`, `course.kmp`, `course.kcl`, the object `.brres
 - `tools/prop-actor/`: unpacks and converts a Wii course, and registers it as a new actor in the game's 1.8.0 tables. Its subcommands:
   - `unpack`: unpacks a Mario Kart Wii `.szs` course archive into its models, KMP, KCL, and `summary.json`.
   - `textures`: converts Wii `TEX0` textures to Switch 2 BNTX files (`extracted/mod/model/Tex/*.bntx.zs`) and `manifest.json`.
-  - `model`: converts a Wii course `.brres` into a Mario Kart World `.bfres.zs` model, scaled by 0.012 and optionally anchored to the KMP start point.
+  - `model`: converts a Wii course `.brres` (plus optional `--skybox` `vrcorn_model.brres`) into a Mario Kart World `.bfres.zs` model, scaled by 0.012 and optionally anchored to the KMP start point.
+  - `collision`: converts a Mario Kart Wii `.kcl` collision mesh into a Switch 2 `.bphsh.zs` Phive `hknpMeshShape` file.
   - `kmp` and `scale`: read a Mario Kart Wii KMP file, and compare its route with a Mario Kart World course to measure the Wii-to-Switch scale.
-  - `inspect`: prints header, mesh, material, and texture metadata for BFRES, BNTX, and BRRES files.
+  - `inspect`: prints header, mesh, material, texture, Phive, BYML, and SARC metadata.
 - `tools/emutest-mac/`: macOS Lichii emulator test harness.
 
-Convert textures and geometry with:
+Convert textures, geometry, and collision with:
 
 ```bash
-cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- textures extracted/mod/model extracted/wii/shopping_course/course_model.brres
-cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- model COURSE.brres OUT.bfres.zs FILE_NAME MODEL_NAME [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] [--kmp COURSE.kmp]
+cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- textures extracted/mod/model extracted/wii/shopping_course/course_model.brres extracted/wii/shopping_course/vrcorn_model.brres
+cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- model COURSE.brres OUT.bfres.zs FILE_NAME MODEL_NAME [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] [--kmp COURSE.kmp] [--skybox VRCORN.brres]
+cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- collision COURSE.kcl OUT.bphsh.zs [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] [--kmp COURSE.kmp]
 ```
 
 ## Testing
