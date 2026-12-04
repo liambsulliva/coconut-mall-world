@@ -196,7 +196,9 @@ fn run(out: &Path, course: &str, module: Option<&Path>, route: &str) -> Result<(
             start.elapsed().as_secs()
         );
         step += 1;
-        let intro = text.contains(&course.to_lowercase())
+        // OCR often cuts the intro's course name short ("moo mo"), so match its first 6 characters.
+        let key: String = course.to_lowercase().chars().take(6).collect();
+        let intro = text.contains(&key)
             && !text.contains("cup")
             && !text.contains("grand prix");
         course_seen |= intro;
