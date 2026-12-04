@@ -51,7 +51,7 @@ struct Args {
     part: String,
     course: String,
     at: Vec3,
-    yaw: f32,
+    rotate: [f32; 3],
     out: PathBuf,
     place: bool,
     physics: bool,
@@ -69,7 +69,7 @@ fn parse_args() -> Result<Args> {
         part: "CMallPart000".into(),
         course: "Banc/Race_MooMooFarm_A_00[Game03].bcett.byml.zs".into(),
         at: Vec3::ZERO,
-        yaw: 0.0,
+        rotate: [0.0; 3],
         out: PathBuf::from("tmp/prop-actor/mods/CoconutProp"),
         place: true,
         physics: false,
@@ -95,7 +95,11 @@ fn parse_args() -> Result<Args> {
                 let n: Vec<f32> = v.split(',').map(str::parse).collect::<std::result::Result<_, _>>()?;
                 a.at = Vec3::from_slice(n.get(..3).ok_or("--at wants x,y,z")?);
             }
-            "--yaw" => a.yaw = v.parse::<f32>()?.to_radians(),
+            "--yaw" => a.rotate[1] = v.parse::<f32>()?.to_radians(),
+            "--rotate" => {
+                let n: Vec<f32> = v.split(',').map(|s| s.parse::<f32>().map(f32::to_radians)).collect::<std::result::Result<_, _>>()?;
+                a.rotate = n.get(..3).ok_or("--rotate wants rx,ry,rz (degrees)")?.try_into()?;
+            }
             "--out" => a.out = v.into(),
             "--vanilla-model" => a.vanilla_model = Some(v),
             "--model-info-from" => a.model_info_from = Some(v),
@@ -422,18 +426,19 @@ fn place(a: &Args, actor: &str, template_actor: &str) -> Result<()> {
     let catalog = Catalog::load(&a.romfs, &mods_root.join("../catalog-cache"), &|line| eprintln!("{line}"))?;
     let mut document = Document::new(workspace.load(&a.course, None)?);
     let hash = document
-        .add_actor(&catalog, "CmnObj_ItemBox000_A_00", a.at, a.yaw)
+        .add_actor(&catalog, "CmnObj_ItemBox000_A_00", a.at, a.rotate[1])
         .ok_or("item box missing from catalog")?;
     let slot = document
         .actors_mut()
         .iter_mut()
         .find(|x| x.get("Hash").and_then(Byml::as_u64) == Some(hash))
         .ok_or("added actor not found")?;
-    for key in ["Hash", "InstanceId", "Rotate"] {
+    for key in ["Hash", "InstanceId"] {
         placed.insert(key, slot.get(key).cloned().ok_or("added actor lacks a field")?);
     }
     // Item boxes lift Translate.Y by BancTransOffset (+1.5 m); place this prop at the exact requested coordinates.
     placed.insert("Translate", Byml::floats(&a.at.to_array()));
+    placed.insert("Rotate", Byml::floats(&a.rotate));
     // World files name each actor's area: take it from the nearest actor already there.
     // Race files have none. The template's SRTHash is for its own transform.
     placed.remove("AreaName");
@@ -470,7 +475,14 @@ fn place(a: &Args, actor: &str, template_actor: &str) -> Result<()> {
     if !saved.ok {
         return Err(saved.errors.join(", ").into());
     }
-    println!("{} at {:?}, yaw {:.1}", actor, a.at, a.yaw.to_degrees());
+    println!(
+        "{} at {:?}, rotate ({:.3}, {:.3}, {:.3}) deg",
+        actor,
+        a.at,
+        a.rotate[0].to_degrees(),
+        a.rotate[1].to_degrees(),
+        a.rotate[2].to_degrees()
+    );
     Ok(())
 }
 
