@@ -105,12 +105,7 @@ def build_mips_rgba(rgba, w, h):
     return mips
 
 
-def build_rlt(rlt_pos, sec0_size, brtd_pos, brtd_size, ptr_offsets):
-    """Build a Nintendo _RLT relocation table for 2 sections (headers + BRTD).
-
-    `ptr_offsets` is a sorted list of absolute offsets in section 0 that hold u64 pointers.
-    """
-    # Group contiguous 8-byte pointers into RLT entries
+def _rlt_entries(ptr_offsets):
     entries = []
     if ptr_offsets:
         sorted_offs = sorted(set(ptr_offsets))
@@ -122,15 +117,25 @@ def build_rlt(rlt_pos, sec0_size, brtd_pos, brtd_size, ptr_offsets):
                 count += 1
             entries.append((start, 1, count, 0))
             i += count
+    return entries
+
+
+def build_rlt(rlt_pos, sec0_size, brtd_pos, brtd_size, sec0_ptrs, sec1_ptrs):
+    """Build a Nintendo _RLT relocation table for 2 sections (headers + BRTD).
+
+    sec0_ptrs holds pointer sites targeting section 0; sec1_ptrs holds sites targeting BRTD.
+    """
+    e0 = _rlt_entries(sec0_ptrs)
+    e1 = _rlt_entries(sec1_ptrs)
 
     out = bytearray()
     out += b"_RLT"
     out += struct.pack("<III", rlt_pos, 2, 0)
     # Section 0: headers (0..sec0_size)
-    out += struct.pack("<QIIII", 0, 0, sec0_size, 0, len(entries))
-    # Section 1: BRTD texture data (no pointers inside)
-    out += struct.pack("<QIIII", 0, brtd_pos, brtd_size, len(entries), 0)
-    for pos, struct_cnt, off_cnt, pad_cnt in entries:
+    out += struct.pack("<QIIII", 0, 0, sec0_size, 0, len(e0))
+    # Section 1: BRTD texture data
+    out += struct.pack("<QIIII", 0, brtd_pos, brtd_size, len(e0), len(e1))
+    for pos, struct_cnt, off_cnt, pad_cnt in e0 + e1:
         out += struct.pack("<IHBB", pos, struct_cnt, off_cnt, pad_cnt)
     return bytes(out)
 
@@ -167,23 +172,21 @@ def build_bntx(name, width, height, rgba, srgb=True, has_alpha=True):
     info_arr_off = 0x58
     str_block_off = 0x60
 
-    # Build _STR with "" (for root) and `name`
+    # Build _STR with "" (for root) and `name` (0x14-byte header, matching vanilla BNTX)
     name_bytes = name.encode("utf-8")
     str_payload = bytearray()
     # String 0: empty string for _DIC root
-    empty_str_off = str_block_off + 0x18
+    empty_str_off = str_block_off + 0x14
     str_payload += struct.pack("<H", 0) + b"\x00\x00"
     # String 1: texture name
-    name_str_off = str_block_off + 0x18 + len(str_payload)
+    name_str_off = str_block_off + 0x14 + len(str_payload)
     str_payload += struct.pack("<H", len(name_bytes)) + name_bytes + b"\x00"
     if len(str_payload) & 1:
         str_payload += b"\x00"
-    str_block_size = align_up(0x18 + len(str_payload), 8)
+    str_block_size = align_up(0x14 + len(str_payload), 8)
     str_block = bytearray()
     str_block += b"_STR"
-    str_block += struct.pack("<II", str_block_size, str_block_size)
-    str_block += struct.pack("<Q", 0)
-    str_block += struct.pack("<I", 1)  # 1 non-empty string
+    str_block += struct.pack("<IIII", str_block_size, str_block_size, 0, 1)
     str_block += str_payload
     str_block += b"\x00" * (str_block_size - len(str_block))
 
@@ -192,16 +195,20 @@ def build_bntx(name, width, height, rgba, srgb=True, has_alpha=True):
     dict_block = bytearray()
     dict_block += b"_DIC"
     dict_block += struct.pack("<I", len(dic_nodes) - 1)
-    ptr_offsets = []
+    sec0_ptrs = []
     for i, (ref_bit, left, right, n) in enumerate(dic_nodes):
         node_off = dict_off + 8 + i * 16
         s_off = empty_str_off if i == 0 else name_str_off
         dict_block += struct.pack("<iHHQ", ref_bit, left, right, s_off)
-        ptr_offsets.append(node_off + 8)
+        sec0_ptrs.append(node_off + 8)
 
     brti_off = align_up(dict_off + len(dict_block), 8)
+    str_span = brti_off - str_block_off
+    struct.pack_into("<II", str_block, 4, str_span, str_span)
     brti_size = 0xA0
-    mips_arr_off = brti_off + brti_size
+    tex_slot_off = brti_off + brti_size
+    view_slot_off = tex_slot_off + 0x100
+    mips_arr_off = view_slot_off + 0x100
     mips_arr_size = mip_count * 8
     sec0_end = align_up(mips_arr_off + mips_arr_size, 8)
 
@@ -212,18 +219,18 @@ def build_bntx(name, width, height, rgba, srgb=True, has_alpha=True):
 
     rlt_off = align_up(brtd_off + brtd_size, 0x200)
 
-    # Record all u64 pointers in section 0 for _RLT
-    # Ounc container header pointers: info_arr (0x28), brtd (0x30), dict (0x38)
-    ptr_offsets.extend([0x28, 0x30, 0x38])
-    # info_ptr_array[0]
-    ptr_offsets.append(info_arr_off)
-    # BRTI pointers: name_off (+0x60), parent_off (+0x68), mips_arr_off (+0x70)
-    ptr_offsets.extend([brti_off + 0x60, brti_off + 0x68, brti_off + 0x70])
-    # mip_offsets entries (all point into BRTD!)
-    for m in range(mip_count):
-        ptr_offsets.append(mips_arr_off + 8 * m)
+    # Record all u64 pointers by target section for _RLT
+    # Section 0 pointers: Ounc info_arr (0x28), dict (0x38), info_ptr_array[0],
+    # BRTI name (+0x60), parent (+0x68), mips_arr (+0x70), tex_slot (+0x80), view_slot (+0x88)
+    sec0_ptrs.extend([
+        0x28, 0x38, info_arr_off,
+        brti_off + 0x60, brti_off + 0x68, brti_off + 0x70,
+        brti_off + 0x80, brti_off + 0x88,
+    ])
+    # Section 1 pointers (into BRTD): Ounc brtd_off (0x30) and all mip_offsets entries
+    sec1_ptrs = [0x30] + [mips_arr_off + 8 * m for m in range(mip_count)]
 
-    rlt_bytes = build_rlt(rlt_off, brtd_off, brtd_off, brtd_size, ptr_offsets)
+    rlt_bytes = build_rlt(rlt_off, sec0_end, brtd_off, brtd_size, sec0_ptrs, sec1_ptrs)
     file_size = rlt_off + len(rlt_bytes)
 
     buf = bytearray(file_size)
@@ -237,10 +244,10 @@ def build_bntx(name, width, height, rgba, srgb=True, has_alpha=True):
         0x00040101,
         0xFEFF,
         9,              # alignment = 1 << 9 (512)
-        0,              # addr_size
+        0x40,           # addr_size = 64
         name_str_off + 2,
         0,              # flags
-        0x20,           # first block offset
+        str_block_off,  # first block offset (_STR)
         rlt_off,
         file_size,
     )
@@ -266,22 +273,22 @@ def build_bntx(name, width, height, rgba, srgb=True, has_alpha=True):
 
     # BRTI
     channels = (2, 3, 4, 5) if has_alpha else (2, 3, 4, 1)
-    # texture_layout2: 0x00010007 is standard for Switch/Orin 2D textures
+    brti_span = brtd_off - brti_off
     struct.pack_into(
         "<4sIQBBHHH7III",
         buf,
         brti_off,
         b"BRTI",
-        0,
-        brti_size + mips_arr_size,
-        0x01,           # flags
+        brti_span,
+        brti_span,
+        0x09,           # flags (matches shipped Ounc BNTX)
         2,              # dim = 2D
         0,              # tile_mode = block linear
         0,              # swizzle
         mip_count,
         1,              # multi_sample_count
         fmt,
-        0x20,           # access_flags = Texture
+        0x21,           # access_flags (matches shipped Ounc BNTX)
         width,
         height,
         1,              # depth
@@ -309,6 +316,7 @@ def build_bntx(name, width, height, rgba, srgb=True, has_alpha=True):
         0x20,           # parent_off = Ounc container
         mips_arr_off,
     )
+    struct.pack_into("<QQ", buf, brti_off + 0x80, tex_slot_off, view_slot_off)
 
     # mip_offsets
     for m, rel in enumerate(mip_rel_offsets):

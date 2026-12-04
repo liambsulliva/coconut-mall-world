@@ -127,10 +127,11 @@ class _BinaryBuilder:
         # _STR header, as shipped models have it: magic, next block, block size (patched once the
         # file is laid out), padding, string count. The strings start at +0x14.
         self.buf.extend(b"\x00" * 0x14)
-        # Always emit empty string first for _DIC root nodes
-        if "" not in self.strings:
-            self._str_order.insert(0, "")
-            self.strings[""] = None
+        # Always emit empty string first for _DIC root nodes and header +0xD0
+        if "" in self._str_order:
+            self._str_order.remove("")
+        self._str_order.insert(0, "")
+        self.strings[""] = None
         for s in self._str_order:
             self.align(2)
             off = self.pos()
@@ -147,7 +148,7 @@ class _BinaryBuilder:
         self.align(8)
         off = self.pos()
         nodes = build_res_dic(names)
-        self.buf.extend(b"_DIC")
+        self.buf.extend(b"\x00\x00\x00\x00")
         self.buf.extend(struct.pack("<I", len(nodes) - 1))
         str_fixups = []
         for i, (ref_bit, left, right, name) in enumerate(nodes):
@@ -359,7 +360,7 @@ def build_bfres(file_name, model_name, parts, donor):
     struct.pack_into("<H", b.buf, 0xDC, 1)  # 1 model
 
     # FSKL (1 identity root bone)
-    fskl_off = b.reserve(0x48, align=8)
+    fskl_off = b.reserve(0x40, align=8)
     bone_arr_off = b.reserve(0x58, align=8)
     bone_dict_off, f = b.emit_dict(["Root"])
     str_fixups.extend(f)
@@ -413,23 +414,22 @@ def build_bfres(file_name, model_name, parts, donor):
         gpu_buf.extend(blob)
     gpu_buf.extend(b"\x00" * (-len(gpu_buf) % 8))
     idx_total = len(gpu_buf)
-    total_verts = 0
 
-    # Shared attribute spec matching Stage_MooMooFarm_A FVTX[1]:
-    # _p0: 0x1805 (R32G32B32_FLOAT) @ +0
-    # _u0: 0x1705 (R32G32_FLOAT)    @ +12
-    # _n0: 0x0e02 (R10G10B10A2_SNORM) @ +20
-    # _t0: 0x0e02 (R10G10B10A2_SNORM) @ +24
-    # _u1: 0x1205 (R16G16_FLOAT)    @ +28
-    # Stride = 32 bytes
+    # Shared attribute spec matching CmnObj_BridgeRailroadWL000 and GBA Peach Circuit:
+    # _p0: 0x1805 (R32G32B32_FLOAT)  @ +0
+    # _n0: 0x0e02 (R10G10B10A2_SNORM) @ +12
+    # _t0: 0x0e02 (R10G10B10A2_SNORM) @ +16
+    # _u0: 0x1205 (R16G16_FLOAT)     @ +20
+    # _u1: 0x1205 (R16G16_FLOAT)     @ +24
+    # Stride = 28 bytes
     ATTR_SPEC = [
         ("_p0", 0x1805, 0, 0),
-        ("_u0", 0x1705, 12, 0),
-        ("_n0", 0x0E02, 20, 0),
-        ("_t0", 0x0E02, 24, 0),
-        ("_u1", 0x1205, 28, 0),
+        ("_n0", 0x0E02, 12, 0),
+        ("_t0", 0x0E02, 16, 0),
+        ("_u0", 0x1205, 20, 0),
+        ("_u1", 0x1205, 24, 0),
     ]
-    VTX_STRIDE = 32
+    VTX_STRIDE = 28
     half_05 = float_to_half(0.5)
 
     for idx, part in enumerate(parts):
@@ -439,7 +439,6 @@ def build_bfres(file_name, model_name, parts, donor):
         indices = part["indices"]
         nverts = len(positions)
         ninds = len(indices)
-        total_verts += nverts
 
         tangents = compute_tangents(positions, normals, uvs, indices)
 
@@ -452,13 +451,13 @@ def build_bfres(file_name, model_name, parts, donor):
             tx, ty, tz = tangents[v]
             u, vv = uvs[v]
             struct.pack_into(
-                "<5fIIHH",
+                "<3fII4H",
                 vtx_bytes,
                 v * VTX_STRIDE,
                 px, py, pz,
-                u, vv,
                 pack_10_10_10_2_snorm(nx, ny, nz, 0.0),
                 pack_10_10_10_2_snorm(tx, ty, tz, 1.0),
+                float_to_half(u), float_to_half(vv),
                 half_05, half_05,
             )
         gpu_buf.extend(vtx_bytes)
@@ -505,43 +504,49 @@ def build_bfres(file_name, model_name, parts, donor):
             0x00080000, # skin_weight_count 0; byte +0x56 is 8 in every shipped model
         )
 
-        # --- Emit FSHP ---
+        # --- Emit FSHP (4 LODs sharing LOD0's index data, matching CmnObj LodInfo2) ---
+        lod_count = 4
         fshp_off = fshp_arr_off + idx * 0x60
-        mesh_off = b.reserve(0x38, align=8)
-        mesh_gfx_off = b.reserve(0x48, align=8)
-        submesh_off = b.reserve(0x08, align=8)
-        idx_size_info_off = b.reserve(0x10, align=8)
-        bbox_off = b.reserve(24 * 2, align=8)  # 1 mesh bbox + 1 submesh bbox
-        bsphere_off = b.reserve(4, align=8)
+        mesh_arr_off = b.reserve(lod_count * 0x38, align=8)
+        mesh_gfx_arr_off = b.reserve(lod_count * 0x48, align=8)
+        submesh_arr_off = b.reserve(lod_count * 0x08, align=8)
+        idx_size_arr_off = b.reserve(lod_count * 0x10, align=8)
+        bbox_off = b.reserve(24 * 2 * lod_count, align=8)
+        bsphere_off = b.reserve(4 * lod_count, align=8)
 
-        struct.pack_into("<II", b.buf, submesh_off, 0, ninds)
-        struct.pack_into("<I", b.buf, idx_size_info_off, idx_buf_size)
         center, extent, radius = _mesh_bounds(positions)
-        for k in range(2):
-            struct.pack_into("<6f", b.buf, bbox_off + k * 24, *center, *extent)
-        struct.pack_into("<f", b.buf, bsphere_off, radius)
+        for lod in range(lod_count):
+            mesh_off = mesh_arr_off + lod * 0x38
+            mesh_gfx_off = mesh_gfx_arr_off + lod * 0x48
+            submesh_off = submesh_arr_off + lod * 0x08
+            idx_size_info_off = idx_size_arr_off + lod * 0x10
+            struct.pack_into("<II", b.buf, submesh_off, 0, ninds)
+            struct.pack_into("<I", b.buf, idx_size_info_off, idx_buf_size)
+            for k in range(2):
+                struct.pack_into("<6f", b.buf, bbox_off + (lod * 2 + k) * 24, *center, *extent)
+            struct.pack_into("<f", b.buf, bsphere_off + lod * 4, radius)
 
-        b.write_ptr(mesh_off + 0x00, submesh_off)
-        mempool_sites.append(mesh_off + 0x08)
-        b.write_ptr(mesh_off + 0x10, mesh_gfx_off)
-        b.write_ptr(mesh_off + 0x18, idx_size_info_off)
-        struct.pack_into(
-            "<5IHH",
-            b.buf,
-            mesh_off + 0x20,
-            idx_data_rel,
-            3,          # prim_type = Triangles
-            idx_fmt,
-            ninds,
-            0,          # base_vertex
-            1,          # submesh_count
-            0,
-        )
+            b.write_ptr(mesh_off + 0x00, submesh_off)
+            mempool_sites.append(mesh_off + 0x08)
+            b.write_ptr(mesh_off + 0x10, mesh_gfx_off)
+            b.write_ptr(mesh_off + 0x18, idx_size_info_off)
+            struct.pack_into(
+                "<5IHH",
+                b.buf,
+                mesh_off + 0x20,
+                idx_data_rel,
+                3,          # prim_type = Triangles
+                idx_fmt,
+                ninds,
+                0,          # base_vertex
+                1,          # submesh_count
+                0,
+            )
 
         struct.pack_into("<4sI", b.buf, fshp_off, b"FSHP", 0x00000002)
         fix_str(fshp_off + 0x08, part["name"])
         b.write_ptr(fshp_off + 0x10, fvtx_off)
-        b.write_ptr(fshp_off + 0x18, mesh_off)
+        b.write_ptr(fshp_off + 0x18, mesh_arr_off)
         b.write_ptr(fshp_off + 0x38, bbox_off)
         b.write_ptr(fshp_off + 0x40, bsphere_off)
         struct.pack_into(
@@ -554,7 +559,7 @@ def build_bfres(file_name, model_name, parts, donor):
             idx,        # vtx_buf_idx
             0,          # skin_bone_idx_cnt
             0,          # max_vtx_skin
-            1,          # mesh_count (LOD0)
+            lod_count,  # mesh_count
             0,          # key_shape_cnt
             0,          # target_attr_cnt
             0,
@@ -575,7 +580,7 @@ def build_bfres(file_name, model_name, parts, donor):
     b.write_ptr(fmdl_off + 0x38, fmat_arr_off)
     b.write_ptr(fmdl_off + 0x40, fmat_dict_off)
     b.write_ptr(fmdl_off + 0x48, donor.shared_assign(b, fix_str)[1])
-    struct.pack_into("<HHHHII", b.buf, fmdl_off + 0x68, nparts, nparts, nparts, 1, total_verts, 0)
+    struct.pack_into("<HHHHHHI", b.buf, fmdl_off + 0x68, nparts, nparts, nparts, 1, 0, 0, 0)
 
     # Emit _STR and resolve all string pointers
     str_pool_off, sec0_end = b.emit_string_pool()

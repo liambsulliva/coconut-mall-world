@@ -12,14 +12,14 @@ def _get_bit(name_bytes, bit_idx):
     byte_idx = bit_idx >> 3
     if byte_idx >= len(name_bytes):
         return 0
-    return (name_bytes[byte_idx] >> (bit_idx & 7)) & 1
+    return (name_bytes[len(name_bytes) - 1 - byte_idx] >> (bit_idx & 7)) & 1
 
 
 def _first_diff_bit(a, b):
     max_len = max(len(a), len(b))
     for byte_idx in range(max_len):
-        ba = a[byte_idx] if byte_idx < len(a) else 0
-        bb = b[byte_idx] if byte_idx < len(b) else 0
+        ba = a[len(a) - 1 - byte_idx] if byte_idx < len(a) else 0
+        bb = b[len(b) - 1 - byte_idx] if byte_idx < len(b) else 0
         diff = ba ^ bb
         if diff:
             bit = 0

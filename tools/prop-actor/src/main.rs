@@ -276,13 +276,14 @@ fn main() -> Result<()> {
                     set_number(&mut root, "LoadDist", reach)?;
                     set_number(&mut root, "ModelSubMeshCount", bounds.parts as f64)?;
                     if let Some(heap) = root.get_mut("RenderModelHeapSize") {
-                        // Scale the template's model heap by model size.
+                        // Scale the template's model heap upward for larger models, never below the template's floor.
                         let template_model = a.template.join(format!(
                             "Model/CmnObj_{TEMPLATE_PART}.CmnObj_{TEMPLATE_PART}_A.bfres.zs"
                         ));
                         let ratio = model_bytes as f64 / read_file(&template_model)?.len() as f64;
                         let old = heap.get("Default").and_then(Byml::as_f64).unwrap_or(0.0);
-                        set_number(heap, "Default", (old * ratio * 1.25 / 256.0).ceil() * 256.0)?;
+                        let bytes = (old * ratio * 1.5).max(old * 1.5).max(262_144.0);
+                        set_number(heap, "Default", (bytes / 256.0).ceil() * 256.0)?;
                     }
                 }
                 "fmdbsummary_general_format" => {
