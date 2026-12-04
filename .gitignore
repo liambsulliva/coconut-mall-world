@@ -1,3 +1,23 @@
 extracted/
 tmp/
 target/
+out/
+romfs/
+# Game data stays out of git: Switch and Wii formats, archives and dumps.
+*.zs
+*.bfres
+*.bntx
+*.byml
+*.bgyml
+*.sarc
+*.msarc
+*.rsizetable
+*.bphsh
+*.bphsc
+*.szs
+*.brres
+*.kmp
+*.kcl
+*.wbfs
+*.nup
+*.keys
