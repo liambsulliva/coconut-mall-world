@@ -43,6 +43,8 @@ struct Args {
     out: PathBuf,
     place: bool,
     physics: bool,
+    vanilla_model: Option<String>,
+    model_info_from: Option<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -59,6 +61,8 @@ fn parse_args() -> Result<Args> {
         out: PathBuf::from("tmp/prop-actor/mods/CoconutProp"),
         place: true,
         physics: false,
+        vanilla_model: None,
+        model_info_from: None,
     };
     let mut it = env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -81,6 +85,8 @@ fn parse_args() -> Result<Args> {
             }
             "--yaw" => a.yaw = v.parse::<f32>()?.to_radians(),
             "--out" => a.out = v.into(),
+            "--vanilla-model" => a.vanilla_model = Some(v),
+            "--model-info-from" => a.model_info_from = Some(v),
             _ => return Err(format!("unknown option {flag}").into()),
         }
     }
@@ -230,6 +236,27 @@ fn main() -> Result<()> {
             }
             let (mut root, version) = byml::from_bytes(data)?;
             rename(&mut root, TEMPLATE_PART, &a.part);
+            // Draw a shipped model instead, to test the registry apart from the model file.
+            if let (Some(other), "modelinfo_general_format") = (&a.vanilla_model, pack) {
+                let twin = name.replace(TEMPLATE_PART, other);
+                let data = files.get(&twin).ok_or_else(|| format!("1.8.0 has no {twin}"))?;
+                root = byml::from_bytes(data)?.0;
+            }
+            // Keep a shipped actor's model info, pointed at this part's model.
+            if let (Some(other), "modelinfo_general_format") = (&a.model_info_from, pack) {
+                let twin = name.replace(TEMPLATE_PART, other);
+                let data = files.get(&twin).ok_or_else(|| format!("1.8.0 has no {twin}"))?;
+                let fmdb = format!("Work/Model/CmnObj/CmnObj_{0}/output/CmnObj_{0}_A.fmdb", a.part);
+                let mut info = byml::from_bytes(data)?.0;
+                let first = info
+                    .get_mut("ModelResource")
+                    .and_then(Byml::as_array_mut)
+                    .and_then(|r| r.first_mut())
+                    .ok_or("model info has no ModelResource")?;
+                first.insert("Fmdb", Byml::Str(fmdb));
+                println!("model info from {other}: {}", serde_json::to_string(&mkwtrack::typedjson::to_json(&info))?);
+                root = info;
+            }
             match pack {
                 "actor_general_format" => {
                     if !a.physics {
