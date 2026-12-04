@@ -1,10 +1,10 @@
-"""Write Mario Kart World BFRES v10.2.1 models (Model/Stage_*.bfres.zs).
+"""Write Mario Kart World BFRES v10.2.1 models (Model/*.bfres.zs).
 
-Supports both standalone FMAT generation and donor-template FMAT cloning from a
-shipped Stage_*.bfres.zs so Mario Kart World's DriveRefreshUber shader parameters
-stay intact.
+Materials are copied from a shipped model (the donor), because the game hangs on a material
+that lacks the DriveRefreshUber render info and shader parameters its own models carry.
 """
 
+import bisect
 import math
 import os
 import struct
@@ -121,11 +121,12 @@ class _BinaryBuilder:
         return s
 
     def emit_string_pool(self):
-        """Emit the _STR block and return (str_pool_off, dict[str -> abs_off])."""
+        """Emit the _STR block; return its offset and the offset just past the last string."""
         self.align(8)
         pool_off = self.pos()
-        # _STR header: 0x18 bytes (magic, size, size, pad8, count)
-        self.buf.extend(b"\x00" * 0x18)
+        # _STR header, as shipped models have it: magic, next block, block size (patched once the
+        # file is laid out), padding, string count. The strings start at +0x14.
+        self.buf.extend(b"\x00" * 0x14)
         # Always emit empty string first for _DIC root nodes
         if "" not in self.strings:
             self._str_order.insert(0, "")
@@ -136,11 +137,10 @@ class _BinaryBuilder:
             self.strings[s] = off
             raw = s.encode("utf-8")
             self.buf.extend(struct.pack("<H", len(raw)) + raw + b"\x00")
-        self.align(8)
-        pool_size = self.pos() - pool_off
+        pool_end = self.pos()
         non_empty = sum(1 for s in self._str_order if s != "")
-        struct.pack_into("<4sIIQI", self.buf, pool_off, b"_STR", pool_size, pool_size, 0, non_empty)
-        return pool_off
+        struct.pack_into("<4sIIII", self.buf, pool_off, b"_STR", 0, 0, 0, non_empty)
+        return pool_off, pool_end
 
     def emit_dict(self, names):
         """Emit a _DIC Patricia trie and return its absolute offset (and list of (ptr_off, name))."""
@@ -158,27 +158,143 @@ class _BinaryBuilder:
         return off, str_fixups
 
 
-def _build_rlt(rlt_pos, sec0_size, buf_pos, buf_size, ptr_offsets):
+def _rlt_entries(sites):
     entries = []
-    if ptr_offsets:
-        sorted_offs = sorted(set(ptr_offsets))
-        i = 0
-        while i < len(sorted_offs):
-            start = sorted_offs[i]
-            count = 1
-            while i + count < len(sorted_offs) and sorted_offs[i + count] == start + 8 * count and count < 255:
-                count += 1
-            entries.append((start, 1, count, 0))
-            i += count
+    sites = sorted(set(sites))
+    i = 0
+    while i < len(sites):
+        start = sites[i]
+        count = 1
+        while i + count < len(sites) and sites[i + count] == start + 8 * count and count < 255:
+            count += 1
+        entries.append((start, 1, count, 0))
+        i += count
+    return entries
 
+
+def _build_rlt(rlt_pos, sections, buf, ptr_offsets):
+    """Build _RLT. Each section lists the pointers that point into it, as shipped models do.
+
+    sections: (start, size) pairs; a pointer belongs to the last section whose start it reaches.
+    """
+    groups = [[] for _ in sections]
+    for site in set(ptr_offsets):
+        target = struct.unpack_from("<Q", buf, site)[0]
+        k = max(i for i, (start, _) in enumerate(sections) if start <= target)
+        groups[k].append(site)
     out = bytearray()
     out += b"_RLT"
-    out += struct.pack("<III", rlt_pos, 2, 0)
-    out += struct.pack("<QIIII", 0, 0, sec0_size, 0, len(entries))
-    out += struct.pack("<QIIII", 0, buf_pos, buf_size, len(entries), 0)
-    for pos, struct_cnt, off_cnt, pad_cnt in entries:
+    out += struct.pack("<III", rlt_pos, len(sections), 0)
+    all_entries = []
+    for (start, size), sites in zip(sections, groups):
+        entries = _rlt_entries(sites)
+        out += struct.pack("<QIIII", 0, start, size, len(all_entries), len(entries))
+        all_entries.extend(entries)
+    for pos, struct_cnt, off_cnt, pad_cnt in all_entries:
         out += struct.pack("<IHBB", pos, struct_cnt, off_cnt, pad_cnt)
     return bytes(out)
+
+
+def _u64(d, o):
+    return struct.unpack_from("<Q", d, o)[0]
+
+
+def _str_at(d, o):
+    n = struct.unpack_from("<H", d, o)[0]
+    return d[o + 2:o + 2 + n].decode("utf-8")
+
+
+class DonorMaterials:
+    """Materials of a shipped BFRES, copied with everything they point to.
+
+    The _RLT lists every pointer in the file, so a block runs from one pointer target to the
+    next. Strings go into the new file's string pool and every other block is copied byte for
+    byte, so each new material gets its own copy of the donor's render info, shader options and
+    parameters, samplers and runtime slots.
+    """
+
+    def __init__(self, path):
+        d = subprocess.check_output(["zstd", "-dc", path]) if path.endswith(".zs") else open(path, "rb").read()
+        self.d = d
+        rlt = struct.unpack_from("<I", d, 0x18)[0]
+        nsec = struct.unpack_from("<I", d, rlt + 8)[0]
+        sections = [struct.unpack_from("<QIIII", d, rlt + 0x10 + 0x18 * i) for i in range(nsec)]
+        self.sec0_end = sections[0][2]
+        entries = rlt + 0x10 + 0x18 * nsec
+        self.ptrs = set()
+        for i in range(sum(s[4] for s in sections)):
+            pos, structs, offsets, pad = struct.unpack_from("<IHBB", d, entries + 8 * i)
+            for k in range(structs):
+                for j in range(offsets):
+                    self.ptrs.add(pos + k * (offsets + pad) * 8 + 8 * j)
+        self.targets = sorted({_u64(d, p) for p in self.ptrs})
+        # Header +0xD0 points at the first string, 0x14 bytes into _STR; +0xD8 is the block's size.
+        pool = _u64(d, 0xD0) - 0x14
+        self.pool = (pool, pool + struct.unpack_from("<I", d, 0xD8)[0])
+        fmdl = _u64(d, 0x28)
+        fmat = _u64(d, fmdl + 0x38)
+        count = struct.unpack_from("<H", d, fmdl + 0x6C)[0]
+        self.materials = {}
+        for i in range(count):
+            off = fmat + 0xB0 * i
+            self.materials[_str_at(d, _u64(d, off + 8))] = off
+
+    def samplers(self, name):
+        return self._dict_names(_u64(self.d, self.materials[name] + 0x38))
+
+    def _dict_names(self, off):
+        n = struct.unpack_from("<I", self.d, off + 4)[0]
+        return [_str_at(self.d, _u64(self.d, off + 8 + 16 * i + 8)) for i in range(1, n + 1)]
+
+    def _block_end(self, t):
+        i = bisect.bisect_right(self.targets, t)
+        end = self.targets[i] if i < len(self.targets) else self.sec0_end
+        if t < self.pool[0]:
+            end = min(end, self.pool[0])
+        return min(end, self.sec0_end)
+
+    def _clone(self, b, fix_str, t, memo):
+        """Copy the block at donor offset t; return ("str", text) or ("off", new offset)."""
+        if self.pool[0] <= t < self.pool[1]:
+            return ("str", _str_at(self.d, t))
+        if t in memo:
+            return memo[t]
+        size = self._block_end(t) - t
+        base = b.reserve(size + t % 8, align=8)
+        new = base + t % 8
+        b.write(new, self.d[t:t + size])
+        memo[t] = ("off", new)
+        self._fix_ptrs(b, fix_str, t, new, size, memo)
+        return memo[t]
+
+    def _fix_ptrs(self, b, fix_str, t, new, size, memo):
+        for p in range(t + (-t % 8), t + size, 8):
+            if p not in self.ptrs:
+                continue
+            target = _u64(self.d, p)
+            struct.pack_into("<Q", b.buf, new + p - t, 0)
+            if not target:
+                continue
+            kind, val = self._clone(b, fix_str, target, memo)
+            if kind == "str":
+                fix_str(new + p - t, val)
+            else:
+                b.write_ptr(new + p - t, val)
+
+    def clone_material(self, b, fix_str, fmat_off, donor_name, name, textures, index):
+        src = self.materials[donor_name]
+        b.write(fmat_off, self.d[src:src + 0xB0])
+        self._fix_ptrs(b, fix_str, src, fmat_off, 0xB0, {})
+        fix_str(fmat_off + 0x08, name)
+        unknown = set(textures) - set(self.samplers(donor_name))
+        if unknown:
+            raise ValueError(f"{donor_name} has no sampler {sorted(unknown)}")
+        # Texture names follow sampler order, as in the shipped models.
+        tex_arr = _u64(b.buf, fmat_off + 0x20)
+        for k, sampler in enumerate(self.samplers(donor_name)):
+            if sampler in textures:
+                fix_str(tex_arr + 8 * k, textures[sampler])
+        struct.pack_into("<H", b.buf, fmat_off + 0xA0, index)
 
 
 def _mesh_bounds(positions):
@@ -203,8 +319,8 @@ def build_bfres(file_name, model_name, parts):
     Each part dict has:
       name: str (unique shape/material suffix)
       material: str (unique material name)
-      texture: str | None (albedo texture name, e.g. 'Cm_sh_road_Alb')
-      cutout: bool (alpha-tested mask material)
+      donor: (DonorMaterials, str) (the shipped material to copy)
+      textures: dict[str, str] (sampler name -> texture name, replacing the donor's)
       positions: list[(x, y, z)]
       normals: list[(nx, ny, nz)]
       uvs: list[(u, v)]
@@ -239,7 +355,7 @@ def build_bfres(file_name, model_name, parts):
     bone_dict_off, f = b.emit_dict(["Root"])
     str_fixups.extend(f)
 
-    struct.pack_into("<4sI", b.buf, fskl_off, b"FSKL", 0x00001000)
+    struct.pack_into("<4sI", b.buf, fskl_off, b"FSKL", 0x00001100)
     b.write_ptr(fskl_off + 0x08, bone_dict_off)
     b.write_ptr(fskl_off + 0x10, bone_arr_off)
     struct.pack_into("<HHH", b.buf, fskl_off + 0x38, 1, 0, 0)
@@ -253,10 +369,10 @@ def build_bfres(file_name, model_name, parts):
         0,          # index
         -1,         # parent
         -1,         # smooth_mtx
-        0,          # rigid_mtx
+        -1,         # rigid_mtx
         -1,         # billboard
         0,          # user_data_cnt
-        0x00001000, # flags (Euler XYZ)
+        0x0F001001, # flags: visible, Euler XYZ, identity transform
         1.0, 1.0, 1.0,
         0.0, 0.0, 0.0, 1.0,
         0.0, 0.0, 0.0,
@@ -271,8 +387,23 @@ def build_bfres(file_name, model_name, parts):
     fmat_dict_off, f = b.emit_dict([p["material"] for p in parts])
     str_fixups.extend(f)
 
-    # Pack vertex and index buffers into one binary blob (placed after _STR at 4096-byte alignment)
+    # Pointers to the memory pool, which follows the GPU buffer; patched once that is placed.
+    mempool_sites = [0xA8]
+
+    # The GPU buffer holds every index buffer, then every vertex buffer, as shipped models do.
+    idx_blobs = []
+    for part in parts:
+        n = len(part["positions"])
+        fmt = "I" if n > 65535 else "H"
+        idx_blobs.append(struct.pack(f"<{len(part['indices'])}{fmt}", *part["indices"]))
+    idx_rels = []
     gpu_buf = bytearray()
+    for blob in idx_blobs:
+        gpu_buf.extend(b"\x00" * (-len(gpu_buf) % 8))
+        idx_rels.append(len(gpu_buf))
+        gpu_buf.extend(blob)
+    gpu_buf.extend(b"\x00" * (-len(gpu_buf) % 8))
+    idx_total = len(gpu_buf)
     total_verts = 0
 
     # Shared attribute spec matching Stage_MooMooFarm_A FVTX[1]:
@@ -303,9 +434,7 @@ def build_bfres(file_name, model_name, parts):
 
         tangents = compute_tangents(positions, normals, uvs, indices)
 
-        # Append vertex buffer (8-byte aligned)
-        if len(gpu_buf) & 7:
-            gpu_buf.extend(b"\x00" * (8 - (len(gpu_buf) & 7)))
+        gpu_buf.extend(b"\x00" * (-len(gpu_buf) % 8))
         vtx_data_rel = len(gpu_buf)
         vtx_bytes = bytearray(nverts * VTX_STRIDE)
         for v in range(nverts):
@@ -326,19 +455,9 @@ def build_bfres(file_name, model_name, parts):
         gpu_buf.extend(vtx_bytes)
         vtx_buf_size = len(vtx_bytes)
 
-        # Append index buffer (8-byte aligned)
-        if len(gpu_buf) & 7:
-            gpu_buf.extend(b"\x00" * (8 - (len(gpu_buf) & 7)))
-        idx_data_rel = len(gpu_buf)
-        use_u32 = nverts > 65535
-        if use_u32:
-            idx_fmt = 2
-            idx_bytes = struct.pack(f"<{ninds}I", *indices)
-        else:
-            idx_fmt = 1
-            idx_bytes = struct.pack(f"<{ninds}H", *indices)
-        gpu_buf.extend(idx_bytes)
-        idx_buf_size = len(idx_bytes)
+        idx_data_rel = idx_rels[idx]
+        idx_fmt = 2 if nverts > 65535 else 1
+        idx_buf_size = len(idx_blobs[idx])
 
         # --- Emit FVTX ---
         fvtx_off = fvtx_arr_off + idx * 0x58
@@ -347,6 +466,8 @@ def build_bfres(file_name, model_name, parts):
         str_fixups.extend(f)
         buf_size_off = b.reserve(0x10, align=8)
         buf_stride_off = b.reserve(0x10, align=8)
+        gfx_buffer_off = b.reserve(0x48, align=8)
+        user_buffer_off = b.reserve(0x08, align=8)
 
         for a_i, (aname, afmt, aoff, abuf) in enumerate(ATTR_SPEC):
             ao = attr_arr_off + a_i * 0x10
@@ -358,6 +479,9 @@ def build_bfres(file_name, model_name, parts):
         struct.pack_into("<4sI", b.buf, fvtx_off, b"FVTX", 0)
         b.write_ptr(fvtx_off + 0x08, attr_arr_off)
         b.write_ptr(fvtx_off + 0x10, attr_dict_off)
+        mempool_sites.append(fvtx_off + 0x18)
+        b.write_ptr(fvtx_off + 0x20, gfx_buffer_off)
+        b.write_ptr(fvtx_off + 0x28, user_buffer_off)
         b.write_ptr(fvtx_off + 0x30, buf_size_off)
         b.write_ptr(fvtx_off + 0x38, buf_stride_off)
         struct.pack_into(
@@ -369,12 +493,13 @@ def build_bfres(file_name, model_name, parts):
             1,          # 1 buffer
             idx,        # section_idx
             nverts,
-            0,          # skin_weight_count
+            0x00080000, # skin_weight_count 0; byte +0x56 is 8 in every shipped model
         )
 
         # --- Emit FSHP ---
         fshp_off = fshp_arr_off + idx * 0x60
         mesh_off = b.reserve(0x38, align=8)
+        mesh_gfx_off = b.reserve(0x48, align=8)
         submesh_off = b.reserve(0x08, align=8)
         idx_size_info_off = b.reserve(0x10, align=8)
         bbox_off = b.reserve(24 * 2, align=8)  # 1 mesh bbox + 1 submesh bbox
@@ -388,6 +513,8 @@ def build_bfres(file_name, model_name, parts):
         struct.pack_into("<f", b.buf, bsphere_off, radius)
 
         b.write_ptr(mesh_off + 0x00, submesh_off)
+        mempool_sites.append(mesh_off + 0x08)
+        b.write_ptr(mesh_off + 0x10, mesh_gfx_off)
         b.write_ptr(mesh_off + 0x18, idx_size_info_off)
         struct.pack_into(
             "<5IHH",
@@ -424,66 +551,15 @@ def build_bfres(file_name, model_name, parts):
             0,
         )
 
-        # --- Emit FMAT ---
+        # --- Emit FMAT: a copy of the part's donor material ---
         fmat_off = fmat_arr_off + idx * 0xB0
-        tex_name = part.get("texture")
-        is_cutout = bool(part.get("cutout", False))
-
-        # ShaderInfo -> ShaderAssign with RenderInfo definitions
-        sh_info_off = b.reserve(0x18, align=8)
-        sh_assign_off = b.reserve(0x60, align=8)
-        ri_keys = ["gsys_alpha_test_enable", "gsys_render_state_mode"]
-        ri_vals_list = ["true" if is_cutout else "false", "mask" if is_cutout else "opaque"]
-        ri_infos_off = b.reserve(len(ri_keys) * 0x10, align=8)
-        ri_dict_off, f = b.emit_dict(ri_keys)
-        str_fixups.extend(f)
-        ri_vals_off = b.reserve(len(ri_keys) * 8, align=8)
-        ri_cnts_off = b.reserve(len(ri_keys) * 4, align=8)
-        ri_offs_off = b.reserve(len(ri_keys) * 2, align=8)
-
-        for k, (kname, kval) in enumerate(zip(ri_keys, ri_vals_list)):
-            fix_str(ri_infos_off + k * 0x10, kname)
-            struct.pack_into("<B", b.buf, ri_infos_off + k * 0x10 + 8, 2)  # type 2 = string
-            fix_str(ri_vals_off + k * 8, kval)
-            struct.pack_into("<H", b.buf, ri_cnts_off + k * 4, 1)
-            struct.pack_into("<H", b.buf, ri_offs_off + k * 2, k * 8)
-
-        fix_str(sh_assign_off + 0x00, "DriveRefreshUber")
-        fix_str(sh_assign_off + 0x08, "DriveRefreshMaterial")
-        b.write_ptr(sh_assign_off + 0x10, ri_infos_off)
-        b.write_ptr(sh_assign_off + 0x18, ri_dict_off)
-        b.write_ptr(sh_info_off + 0x00, sh_assign_off)
-
-        # Textures & Samplers
-        if tex_name:
-            tex_arr_off = b.reserve(8, align=8)
-            fix_str(tex_arr_off, tex_name)
-            samp_arr_off = b.reserve(0x20, align=8)
-            samp_dict_off, f = b.emit_dict(["_a0"])
-            str_fixups.extend(f)
-            ntex = 1
-        else:
-            tex_arr_off = 0
-            samp_arr_off = 0
-            samp_dict_off = 0
-            ntex = 0
-
-        struct.pack_into("<4sI", b.buf, fmat_off, b"FMAT", 1)  # flags=1 (visible)
-        fix_str(fmat_off + 0x08, part["material"])
-        b.write_ptr(fmat_off + 0x10, sh_info_off)
-        if tex_arr_off:
-            b.write_ptr(fmat_off + 0x20, tex_arr_off)
-            b.write_ptr(fmat_off + 0x30, samp_arr_off)
-            b.write_ptr(fmat_off + 0x38, samp_dict_off)
-        b.write_ptr(fmat_off + 0x40, ri_vals_off)
-        b.write_ptr(fmat_off + 0x48, ri_cnts_off)
-        b.write_ptr(fmat_off + 0x50, ri_offs_off)
-        struct.pack_into("<H", b.buf, fmat_off + 0x9C, idx)
-        struct.pack_into("<BB", b.buf, fmat_off + 0xA2, ntex, ntex)  # sampler_cnt, tex_cnt
+        donor, donor_name = part["donor"]
+        donor.clone_material(b, fix_str, fmat_off, donor_name, part["material"], part["textures"], idx)
 
     # Populate FMDL header
     struct.pack_into("<4sI", b.buf, fmdl_off, b"FMDL", 0)
     fix_str(fmdl_off + 0x08, model_name)
+    fix_str(fmdl_off + 0x10, "")
     b.write_ptr(fmdl_off + 0x18, fskl_off)
     b.write_ptr(fmdl_off + 0x20, fvtx_arr_off)
     b.write_ptr(fmdl_off + 0x28, fshp_arr_off)
@@ -493,18 +569,21 @@ def build_bfres(file_name, model_name, parts):
     struct.pack_into("<HHHHII", b.buf, fmdl_off + 0x68, nparts, nparts, nparts, 0, total_verts, 0)
 
     # Emit _STR and resolve all string pointers
-    str_pool_off = b.emit_string_pool()
-    b.write_ptr(0xA8, str_pool_off)
+    str_pool_off, sec0_end = b.emit_string_pool()
+    b.write_ptr(0xD0, str_pool_off + 0x14)
+    struct.pack_into("<I", b.buf, 0xD8, sec0_end - str_pool_off)
     for ptr_off, text in str_fixups:
         b.write_ptr(ptr_off, b.strings[text])
 
-    # Section 1: GPU buffer aligned to 4096 bytes
-    sec0_end = b.pos()
+    # GPU buffer aligned to 4096 bytes, then the memory pool the game builds at load
     b.align(4096)
     buf_data_off = b.pos()
     buf_aligned_size = align_up(len(gpu_buf), 4096)
     b.buf.extend(gpu_buf)
     b.buf.extend(b"\x00" * (buf_aligned_size - len(gpu_buf)))
+    mempool_off = b.reserve(0x120, align=8)
+    for site in mempool_sites:
+        b.write_ptr(site, mempool_off)
 
     # Populate BufferInfo
     struct.pack_into("<II", b.buf, buf_info_off, 0x24, buf_aligned_size)
@@ -513,7 +592,16 @@ def build_bfres(file_name, model_name, parts):
     # Emit _RLT
     b.align(8)
     rlt_off = b.pos()
-    rlt_bytes = _build_rlt(rlt_off, sec0_end, buf_data_off, buf_aligned_size, b.ptrs)
+    struct.pack_into("<I", b.buf, str_pool_off + 8, rlt_off - str_pool_off)
+    sections = [
+        (0, sec0_end),
+        (buf_data_off, idx_total),
+        (buf_data_off + idx_total, buf_aligned_size - idx_total),
+        (mempool_off, 0),
+        (mempool_off, 0x120),
+        (rlt_off, 0),
+    ]
+    rlt_bytes = _build_rlt(rlt_off, sections, b.buf, b.ptrs)
     b.buf.extend(rlt_bytes)
     file_size = len(b.buf)
 
@@ -530,7 +618,7 @@ def build_bfres(file_name, model_name, parts):
         0,
         fname_str_off + 2,
         0,
-        0x20,
+        str_pool_off & 0xFFFF,  # first block; shipped tools keep only the low 16 bits
         rlt_off,
         file_size,
     )

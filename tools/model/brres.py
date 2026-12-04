@@ -219,21 +219,22 @@ def _parse_material(data, off):
     name = _read_cstr(data, off + name_off)
     flags = struct.unpack_from(">I", data, off + 0x10)[0]
     cull_mode = struct.unpack_from(">I", data, off + 0x18)[0]
-    alpha_comp = data[off + 0x1C]
-    num_layers, layer_off = struct.unpack_from(">Ii", data, off + 0x28)
+    # 1 when depth is tested before texturing; alpha-tested (cutout) materials test after.
+    early_z = data[off + 0x1C]
+    num_layers, layer_off = struct.unpack_from(">Ii", data, off + 0x2C)
     textures = []
     if 0 < num_layers <= 16 and layer_off > 0 and off + layer_off + num_layers * 0x34 <= len(data):
         for i in range(num_layers):
             lo = off + layer_off + i * 0x34
             tname_off = struct.unpack_from(">i", data, lo)[0]
             tname = _read_cstr(data, lo + tname_off)
-            wrap_s, wrap_t = struct.unpack_from(">II", data, lo + 0x1C)
+            wrap_s, wrap_t = struct.unpack_from(">II", data, lo + 0x18)
             textures.append({"name": tname, "wrap_s": wrap_s, "wrap_t": wrap_t})
     return {
         "name": name,
         "is_xlu": bool(flags & 1),
         "cull_mode": cull_mode,
-        "alpha_comp": bool(alpha_comp),
+        "cutout": early_z == 0,
         "textures": textures,
     }
 

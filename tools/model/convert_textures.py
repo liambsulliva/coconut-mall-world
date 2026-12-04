@@ -3,7 +3,8 @@
 usage: python3 -I tools/model/convert_textures.py <out_mod_dir> <brres1> [brres2 ...]
 
 Writes <out_mod_dir>/Tex/Stage_CoconutMall_<name>_Alb.bntx.zs for each unique TEX0
-texture and <out_mod_dir>/Tex/manifest.json mapping Wii names to Switch texture names.
+texture and <out_mod_dir>/Tex/manifest.json mapping Wii names to Switch texture names. A texture
+with alpha also gets a _Msk texture holding that alpha, for alpha-tested (cutout) materials.
 """
 
 import json
@@ -17,9 +18,9 @@ from bntx import write_bntx_zs
 from brres import load_brres_textures
 
 
-def switch_tex_name(wii_name):
+def switch_tex_name(wii_name, kind="Alb"):
     safe = re.sub(r"[^A-Za-z0-9_]", "_", wii_name)
-    return f"Stage_CoconutMall_{safe}_Alb"
+    return f"Stage_CoconutMall_{safe}_{kind}"
 
 
 def main():
@@ -49,6 +50,19 @@ def main():
                 has_alpha=tex["has_alpha"],
             )
             total_raw += raw_size
+            if tex["has_alpha"]:
+                alpha = tex["rgba"][3::4]
+                mask = bytes(a for a in alpha for _ in range(4))
+                mask_name = switch_tex_name(wii_name, "Msk")
+                total_raw += write_bntx_zs(
+                    os.path.join(tex_dir, f"{mask_name}.bntx.zs"),
+                    mask_name,
+                    tex["width"],
+                    tex["height"],
+                    mask,
+                    srgb=False,
+                    has_alpha=False,
+                )
             manifest[wii_name] = {
                 "switch_name": sw_name,
                 "file": f"Tex/{sw_name}.bntx.zs",
