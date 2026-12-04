@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (position, rotation, _) = document
         .transform(hash_of(grid))
         .ok_or("Missing grid transform")?;
-    for offset in [-1.6, 0.0, 1.6] {
+    for offset in [-2.5, 0.0, 2.5] {
         let at = position + rotation * (6.0 * Vec3::Z + offset * Vec3::X);
         document
             .add_actor(&catalog, "CmnObj_ItemBox000_A_00", at, yaw)
