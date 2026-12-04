@@ -1,6 +1,9 @@
 import AppKit
 import CoreGraphics
 import Vision
+import Darwin
+
+alarm(30)
 
 guard CGPreflightScreenCaptureAccess() else {
     FileHandle.standardError.write(Data("Screen Recording permission is required for window capture.\n".utf8))
@@ -19,6 +22,7 @@ try capture.run()
 capture.waitUntilExit()
 guard capture.terminationStatus == 0 else { exit(4) }
 let request = VNRecognizeTextRequest()
+request.recognitionLevel = .accurate
 try VNImageRequestHandler(url: URL(fileURLWithPath: path)).perform([request])
 for line in request.results ?? [] {
     if let text = line.topCandidates(1).first { print(text.string) }

@@ -1,4 +1,5 @@
 use serde_json::json;
+use std::os::unix::process::ExitStatusExt;
 use std::{
     env,
     error::Error,
@@ -45,13 +46,14 @@ fn input_script(route: &str) -> Result<String> {
             events.push(format!("{time}:{code}"));
         }
         for code in keys {
-            events.push(format!("{time}.5:-{code}"));
+            let duration = if (79..=82).contains(code) { "12" } else { "5" };
+            events.push(format!("{time}.{duration}:-{code}"));
         }
     };
-    for time in (30..=120).step_by(10) {
+    for time in (10..=30).step_by(10) {
         press(time, &[9, 11]);
     }
-    let mut time = 132;
+    let mut time = 42;
     for step in route.split(',').chain(std::iter::repeat("a").take(12)) {
         let key = match step {
             "a" => Some(4),
@@ -65,9 +67,38 @@ fn input_script(route: &str) -> Result<String> {
         if let Some(code) = key {
             press(time, &[code]);
         }
-        time += 10;
+        time += 5;
     }
     Ok(events.join(","))
+}
+
+fn race_hud(path: &Path) -> Result<bool> {
+    let frame = image::open(path)?.into_rgb8();
+    let width = frame.width();
+    let height = width * 9 / 16;
+    if height == 0 || height > frame.height() {
+        return Ok(false);
+    }
+    let top = frame.height() - height;
+    let fraction = |x, y, w, h, gold| {
+        let mut count = 0u32;
+        for i in x..x + w {
+            for j in y..y + h {
+                let [r, g, b] = frame.get_pixel(i * width / 1280, top + j * height / 720).0;
+                if if gold {
+                    r > 190 && g > 127 && b < 90
+                } else {
+                    r > 220 && g > 220 && b > 220
+                } {
+                    count += 1;
+                }
+            }
+        }
+        count as f32 / (w * h) as f32
+    };
+    Ok((0.3..0.6).contains(&fraction(42, 652, 36, 36, true))
+        && (0.15..0.32).contains(&fraction(80, 650, 60, 40, false))
+        && (0.05..0.2).contains(&fraction(150, 650, 110, 40, false)))
 }
 
 fn run(out: &Path, course: &str, module: Option<&Path>, route: &str) -> Result<()> {
@@ -75,8 +106,30 @@ fn run(out: &Path, course: &str, module: Option<&Path>, route: &str) -> Result<(
     let template = user.join(".local/share/lichii");
     let home = out.join("home");
     let data = home.join(".local/share/lichii");
-    for name in ["keys", "nand", "sdmc"] {
+    for name in ["nand", "sdmc"] {
         copy_dir(&template.join(name), &data.join(name))?;
+    }
+    let keys = env::var_os("MKW_KEYS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let profile_keys = template.join("keys");
+            if profile_keys.join("prod.keys").is_file() {
+                profile_keys
+            } else {
+                user.join("Games")
+            }
+        });
+    let private_keys = data.join("keys");
+    fs::create_dir_all(&private_keys)?;
+    for name in ["prod.keys", "title.keys"] {
+        let source = keys.join(name);
+        if name == "title.keys" && !source.exists() {
+            continue;
+        }
+        if !fs::metadata(&source).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Err(format!("Missing or empty {name} in {}", keys.display()).into());
+        }
+        fs::copy(source, private_keys.join(name))?;
     }
     if let Some(dir) = module {
         if !dir.join("romfs").is_dir() {
@@ -123,23 +176,35 @@ fn run(out: &Path, course: &str, module: Option<&Path>, route: &str) -> Result<(
             .arg(guest.0.id().to_string())
             .arg(&frame)
             .output()?;
-        if shot.status.code() == Some(3) {
+        if shot.status.code() == Some(3) || shot.status.signal() == Some(14) {
+            eprintln!("Capture unavailable at {} seconds", start.elapsed().as_secs());
+            hud_frames = 0;
             continue;
         }
         if !shot.status.success() {
             return Err(format!(
-                "Window capture failed: {}",
+                "Window capture failed ({}): {}",
+                shot.status,
                 String::from_utf8_lossy(&shot.stderr)
             )
             .into());
         }
         let text = String::from_utf8_lossy(&shot.stdout).to_lowercase();
         fs::write(frame.with_extension("txt"), &*text)?;
+        eprintln!(
+            "Captured frame {step} at {} seconds",
+            start.elapsed().as_secs()
+        );
         step += 1;
-        course_seen |= text.contains(&course.to_lowercase());
-        let lap = text
-            .lines()
-            .any(|s| matches!(s.trim().replace(' ', "").as_str(), "1/3" | "2/3" | "3/3"));
+        let intro = text.contains(&course.to_lowercase())
+            && !text.contains("cup")
+            && !text.contains("grand prix");
+        course_seen |= intro;
+        eprintln!(
+            "OCR: {}",
+            text.lines().take(10).collect::<Vec<_>>().join(" / ")
+        );
+        let lap = race_hud(&frame)?;
         hud_frames = if lap { hud_frames + 1 } else { 0 };
         if course_seen && hud_frames >= 2 {
             let logs = fs::read(out.join("emulator.log"))?;
@@ -158,13 +223,13 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let mut course = "Moo Moo Meadows".to_string();
     let mut module = None;
-    let mut route = "a".to_string();
+    let mut route = None;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or("Missing option value")?;
         match flag.as_str() {
             "--course" => course = value,
             "--mod" => module = Some(PathBuf::from(value)),
-            "--route" => route = value,
+            "--route" => route = Some(value),
             _ => return Err(format!("Unknown option {flag}").into()),
         }
     }
@@ -174,7 +239,18 @@ fn main() -> Result<()> {
     let out = root.join(format!("run-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&out)?;
     eprintln!("{}", out.display());
-    let mut result = run(&out, &course, module.as_deref(), &route);
+    let default_route = match course.to_lowercase().as_str() {
+        "moo moo meadows" => "a,a,a,a,right,right,right,right,right,right",
+        "mario bros. circuit" => "a,a,a,a",
+        _ if route.is_some() => "",
+        _ => return Err("Pass --route for a course without a built-in route".into()),
+    };
+    let mut result = run(
+        &out,
+        &course,
+        module.as_deref(),
+        route.as_deref().unwrap_or(default_route),
+    );
     let mut frames = fs::read_dir(&out)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|ext| ext == "png"))
@@ -182,7 +258,7 @@ fn main() -> Result<()> {
     frames.sort();
     if !frames.is_empty() {
         let sheet = Command::new("magick")
-            .arg("montage")
+            .args(["montage", "-quiet"])
             .args(&frames)
             .args(["-thumbnail", "320x180", "-tile", "4x", "-geometry", "+2+2"])
             .arg(out.join("contact.png"))
