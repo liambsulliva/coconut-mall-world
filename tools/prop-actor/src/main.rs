@@ -429,9 +429,11 @@ fn place(a: &Args, actor: &str, template_actor: &str) -> Result<()> {
         .iter_mut()
         .find(|x| x.get("Hash").and_then(Byml::as_u64) == Some(hash))
         .ok_or("added actor not found")?;
-    for key in ["Hash", "InstanceId", "Translate", "Rotate"] {
+    for key in ["Hash", "InstanceId", "Rotate"] {
         placed.insert(key, slot.get(key).cloned().ok_or("added actor lacks a field")?);
     }
+    // Item boxes lift Translate.Y by BancTransOffset (+1.5 m); place this prop at the exact requested coordinates.
+    placed.insert("Translate", Byml::floats(&a.at.to_array()));
     // World files name each actor's area: take it from the nearest actor already there.
     // Race files have none. The template's SRTHash is for its own transform.
     placed.remove("AreaName");
