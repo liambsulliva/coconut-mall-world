@@ -2,17 +2,19 @@
 //! course, registered in the 1.8.0 GymlArchive packs and RSDB the way GBA Peach Circuit
 //! registers its track parts for 1.0.0. Its entries serve as the template.
 //!
-//! The `textures`, `model`, `kmp` and `scale` subcommands convert a Mario Kart Wii course's
-//! files for it.
+//! The `unpack`, `textures`, `model`, `kmp`, `scale` and `inspect` subcommands convert and
+//! inspect a Mario Kart Wii course's files for it.
 
 mod bfres_writer;
 mod bntx_writer;
 mod brres;
 mod convert;
+mod inspect;
 mod kmp;
 mod le;
 mod resdic;
 mod sarc;
+mod wii_szs;
 
 use glam::Vec3;
 use mkwtrack::{
@@ -186,10 +188,12 @@ struct Bounds {
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("unpack") => return wii_szs::unpack(&args[1..]),
         Some("textures") => return convert::textures(&args[1..]),
         Some("model") => return convert::model(&args[1..]),
         Some("kmp") => return convert::kmp_report(&args[1..]),
         Some("scale") => return convert::scale(&args[1..]),
+        Some("inspect") => return inspect::inspect(&args[1..]),
         _ => {}
     }
     let a = parse_args()?;
