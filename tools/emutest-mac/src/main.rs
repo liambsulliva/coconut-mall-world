@@ -139,6 +139,35 @@ fn next_press(text: &str, cup: &str, idle: Duration) -> Option<&'static [&'stati
     }
 }
 
+fn run_ocr(helper: &Path, frame: &Path) -> Result<Option<String>> {
+    let mut child = Command::new(helper)
+        .arg(frame)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if child.try_wait()?.is_some() {
+            let out = child.wait_with_output()?;
+            if !out.status.success() {
+                return Err(format!("OCR failed: {}", String::from_utf8_lossy(&out.stderr)).into());
+            }
+            return Ok(Some(
+                String::from_utf8_lossy(&out.stdout)
+                    .to_lowercase()
+                    .replace('\n', " / "),
+            ));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("  OCR timed out after 15s, skipping frame");
+            return Ok(None);
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
 fn run(out: &Path, course: &str, module: Option<&Path>) -> Result<()> {
     let cup = cup_for(course).ok_or("No menu route for this course; pick the first race of a cup")?;
     let user = PathBuf::from(env::var("HOME")?);
@@ -227,13 +256,9 @@ fn run(out: &Path, course: &str, module: Option<&Path>) -> Result<()> {
         };
         let frame = out.join("latest.png");
         fs::rename(shot["path"].as_str().ok_or("screenshot gave no path")?, &frame)?;
-        let ocr = Command::new(&helper).arg(&frame).output()?;
-        if !ocr.status.success() {
-            return Err(format!("OCR failed: {}", String::from_utf8_lossy(&ocr.stderr)).into());
-        }
-        let text = String::from_utf8_lossy(&ocr.stdout)
-            .to_lowercase()
-            .replace('\n', " / ");
+        let Some(text) = run_ocr(&helper, &frame)? else {
+            continue;
+        };
         polls += 1;
         // Keep about one frame in five for the contact sheet.
         if polls % 5 == 1 {

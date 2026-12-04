@@ -3,6 +3,7 @@ import Vision
 
 let request = VNRecognizeTextRequest()
 request.recognitionLevel = .accurate
+request.usesCPUOnly = true
 try VNImageRequestHandler(url: URL(fileURLWithPath: CommandLine.arguments[1])).perform([request])
 for line in request.results ?? [] {
     if let text = line.topCandidates(1).first { print(text.string) }
