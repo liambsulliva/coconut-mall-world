@@ -137,6 +137,11 @@ fn run(out: &Path, course: &str, module: Option<&Path>, route: &str) -> Result<(
         }
         copy_dir(dir, &data.join("load").join(TITLE).join("test"))?;
     }
+    if let Ok(filter) = env::var("MKW_LOG_FILTER") {
+        let config = home.join(".config/lichii");
+        fs::create_dir_all(&config)?;
+        fs::write(config.join("sdl2-config.ini"), format!("[Miscellaneous]\nlog_filter = {filter}\n"))?;
+    }
     let helper = out.join("capture");
     let status = Command::new("swiftc")
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/capture.swift"))
