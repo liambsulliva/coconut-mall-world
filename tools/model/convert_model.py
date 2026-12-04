@@ -1,16 +1,16 @@
 """Convert a Mario Kart Wii course model into a Mario Kart World stage model.
 
 usage: python3 -I tools/model/convert_model.py COURSE.brres OUT.bfres.zs FILE_NAME MODEL_NAME [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG]
-    [--kmp COURSE.kmp] [--romfs ROMFS] [--material MODEL:MATERIAL] [--cutout-material MODEL:MATERIAL]
+    [--kmp COURSE.kmp] [--romfs ROMFS] [--donor MODEL] [--material NAME] [--cutout-material NAME]
 
 Positions go through transform.py's scale. With an anchor, the model is turned by YAW_DEG around
 Y and moved so the Wii start point (KTPT, read from --kmp) lands on ANCHOR.
 
-Every material is a copy of a material from a shipped model in ROMFS (1.8.0's by default), with
-the Wii texture in its albedo sampler (_a0). Opaque materials copy --material, by default
-CmnObj_FilmRoad000:Mt_FilmParts. Alpha-tested ones copy --cutout-material, by default
-CmnObj_IvyJG000:Mt_Ivy_Cutout, and take the texture's alpha as a mask (_msk0) from
-convert_textures.py.
+Every material is a copy of a material from one shipped model in ROMFS (1.8.0's by default),
+because all materials share that model's shader assignment. The Wii texture goes in the albedo
+sampler (_a0). Opaque materials copy --material and alpha-tested ones copy --cutout-material, which
+also takes the texture's alpha as a mask (_msk0) from convert_textures.py. The default donor,
+CmnObj_BridgeRailroadWL000, has both: Mt_WoodFloor_00 and Mt_CmnTex_Stage_Coaster_NetWire_00.
 """
 
 import math
@@ -31,8 +31,9 @@ def main():
     opts = {
         "--kmp": None,
         "--romfs": os.path.expanduser("~/Games/MKW Dump/updates/917504/romfs"),
-        "--material": "CmnObj_FilmRoad000:Mt_FilmParts",
-        "--cutout-material": "CmnObj_IvyJG000:Mt_Ivy_Cutout",
+        "--donor": "CmnObj_BridgeRailroadWL000",
+        "--material": "Mt_WoodFloor_00",
+        "--cutout-material": "Mt_CmnTex_Stage_Coaster_NetWire_00",
     }
     for flag in opts:
         if flag in args:
@@ -41,15 +42,12 @@ def main():
             del args[i:i + 2]
     kmp_path = opts["--kmp"]
 
-    def donor(spec):
-        model, material = spec.split(":")
-        path = os.path.join(opts["--romfs"], "Model", f"{model}.{model}_A.bfres.zs")
-        materials = DonorMaterials(path)
-        if material not in materials.materials:
-            sys.exit(f"{path} has no material {material}; it has {sorted(materials.materials)}")
-        return materials, material
-
-    opaque, cutout = donor(opts["--material"]), donor(opts["--cutout-material"])
+    model = opts["--donor"]
+    donor_path = os.path.join(opts["--romfs"], "Model", f"{model}.{model}_A.bfres.zs")
+    donor = DonorMaterials(donor_path)
+    for name in (opts["--material"], opts["--cutout-material"]):
+        if name not in donor.materials:
+            sys.exit(f"{donor_path} has no material {name}; it has {sorted(donor.materials)}")
     src, out, file_name, model_name = args[:4]
     anchor = [float(v) for v in args[4:8]] if len(args) >= 8 else None
 
@@ -92,14 +90,14 @@ def main():
             parts.append({
                 "name": f"{model['name']}_{k}_{obj['name']}",
                 "material": f"{mat['name']}_{k}",
-                "donor": cutout if is_cutout else opaque,
+                "donor_material": opts["--cutout-material"] if is_cutout else opts["--material"],
                 "textures": textures,
                 "positions": [place(p) for p in obj["positions"]],
                 "normals": [turn(n) for n in obj["normals"]],
                 "uvs": obj["uvs"],
                 "indices": obj["indices"],
             })
-    size = write_bfres_zs(out, file_name, model_name, parts)
+    size = write_bfres_zs(out, file_name, model_name, parts, donor)
     print(f"wrote {out}: {len(parts)} parts, {sum(len(p['positions']) for p in parts)} vertices, {size} bytes before zstd")
 
 

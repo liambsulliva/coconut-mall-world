@@ -281,10 +281,19 @@ class DonorMaterials:
             else:
                 b.write_ptr(new + p - t, val)
 
+    def shared_assign(self, b, fix_str):
+        """The model-level ShaderAssign (FMDL +0x48), which every material's ShaderInfo shares."""
+        if getattr(self, "_assign_for", None) is not b:
+            src = _u64(self.d, _u64(self.d, 0x28) + 0x48)
+            self._assign_for = b
+            self._assign = (src, self._clone(b, fix_str, src, {})[1])
+        return self._assign
+
     def clone_material(self, b, fix_str, fmat_off, donor_name, name, textures, index):
         src = self.materials[donor_name]
+        assign_src, assign = self.shared_assign(b, fix_str)
         b.write(fmat_off, self.d[src:src + 0xB0])
-        self._fix_ptrs(b, fix_str, src, fmat_off, 0xB0, {})
+        self._fix_ptrs(b, fix_str, src, fmat_off, 0xB0, {assign_src: ("off", assign)})
         fix_str(fmat_off + 0x08, name)
         unknown = set(textures) - set(self.samplers(donor_name))
         if unknown:
@@ -313,13 +322,13 @@ def _mesh_bounds(positions):
     return (cx, cy, cz), (ex, ey, ez), radius
 
 
-def build_bfres(file_name, model_name, parts):
+def build_bfres(file_name, model_name, parts, donor):
     """Build a BFRES v10.2.1 binary from a list of mesh parts.
 
     Each part dict has:
       name: str (unique shape/material suffix)
       material: str (unique material name)
-      donor: (DonorMaterials, str) (the shipped material to copy)
+      donor_material: str (the donor's material to copy)
       textures: dict[str, str] (sampler name -> texture name, replacing the donor's)
       positions: list[(x, y, z)]
       normals: list[(nx, ny, nz)]
@@ -553,8 +562,7 @@ def build_bfres(file_name, model_name, parts):
 
         # --- Emit FMAT: a copy of the part's donor material ---
         fmat_off = fmat_arr_off + idx * 0xB0
-        donor, donor_name = part["donor"]
-        donor.clone_material(b, fix_str, fmat_off, donor_name, part["material"], part["textures"], idx)
+        donor.clone_material(b, fix_str, fmat_off, part["donor_material"], part["material"], part["textures"], idx)
 
     # Populate FMDL header
     struct.pack_into("<4sI", b.buf, fmdl_off, b"FMDL", 0)
@@ -566,7 +574,8 @@ def build_bfres(file_name, model_name, parts):
     b.write_ptr(fmdl_off + 0x30, fshp_dict_off)
     b.write_ptr(fmdl_off + 0x38, fmat_arr_off)
     b.write_ptr(fmdl_off + 0x40, fmat_dict_off)
-    struct.pack_into("<HHHHII", b.buf, fmdl_off + 0x68, nparts, nparts, nparts, 0, total_verts, 0)
+    b.write_ptr(fmdl_off + 0x48, donor.shared_assign(b, fix_str)[1])
+    struct.pack_into("<HHHHII", b.buf, fmdl_off + 0x68, nparts, nparts, nparts, 1, total_verts, 0)
 
     # Emit _STR and resolve all string pointers
     str_pool_off, sec0_end = b.emit_string_pool()
@@ -625,8 +634,8 @@ def build_bfres(file_name, model_name, parts):
     return bytes(b.buf)
 
 
-def write_bfres_zs(path, file_name, model_name, parts):
-    raw = build_bfres(file_name, model_name, parts)
+def write_bfres_zs(path, file_name, model_name, parts, donor):
+    raw = build_bfres(file_name, model_name, parts, donor)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if path.endswith(".zs"):
         compressed = subprocess.check_output(["zstd", "-16", "-c"], input=raw)
