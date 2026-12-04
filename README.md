@@ -36,18 +36,18 @@ That writes `course_model.brres`, `course.kmp`, `course.kcl`, the object `.brres
 ## Tools
 
 - `tools/wii_szs.py`: unpacks a Mario Kart Wii `.szs` course archive into its models, KMP, KCL, and `summary.json`.
-- `tools/model/convert_textures.py`: converts Wii `TEX0` textures to Switch 2 BNTX files (`extracted/mod/model/Tex/*.bntx.zs`) and `manifest.json`.
-- `tools/model/convert_model.py`: converts a Wii course `.brres` into a Mario Kart World `.bfres.zs` stage model, scaled by `tools/model/transform.py` and optionally anchored to a KMP start point.
 - `tools/model/verify_bntx/` and `tools/model/verify_model/`: Rust checks that parse converted `.bntx.zs` and `.bfres.zs` files with `mkwtrack`.
-- `tools/kmp/kmp.py` and `tools/kmp/scale.py`: read Mario Kart Wii KMP files and measure Wii-to-Switch scale.
-- `tools/prop-actor/`: registers a converted model as a new actor in the game's 1.8.0 tables.
+- `tools/prop-actor/`: converts a Wii course and registers it as a new actor in the game's 1.8.0 tables. Its subcommands:
+  - `textures`: converts Wii `TEX0` textures to Switch 2 BNTX files (`extracted/mod/model/Tex/*.bntx.zs`) and `manifest.json`.
+  - `model`: converts a Wii course `.brres` into a Mario Kart World `.bfres.zs` model, scaled by 0.012 and optionally anchored to the KMP start point.
+  - `kmp` and `scale`: read a Mario Kart Wii KMP file, and compare its route with a Mario Kart World course to measure the Wii-to-Switch scale.
 - `tools/emutest-mac/`: macOS Lichii emulator test harness.
 
 Convert textures and geometry with:
 
 ```bash
-python3 -I tools/model/convert_textures.py extracted/mod/model extracted/wii/shopping_course/course_model.brres
-python3 -I tools/model/convert_model.py COURSE.brres OUT.bfres.zs FILE_NAME MODEL_NAME [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] [--kmp COURSE.kmp]
+cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- textures extracted/mod/model extracted/wii/shopping_course/course_model.brres
+cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- model COURSE.brres OUT.bfres.zs FILE_NAME MODEL_NAME [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] [--kmp COURSE.kmp]
 ```
 
 ## Testing

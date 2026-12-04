@@ -20,12 +20,12 @@ The registry and size table carry the game version in their names. 1.8.0 reads o
 Each Wii course is one archive, `files/Race/Course/<course>.szs` on the disc. Coconut Mall's is `shopping_course.szs`. Unpack it as [Game files](../README.md#mario-kart-wii) describes. It holds the course model (`course_model.brres`), objects (other `.brres` files), the KMP (start line, routes, checkpoints, object placements) and the KCL (collision). Then convert the textures and model:
 
 ```bash
-python3 -I tools/model/convert_textures.py extracted/mod/model extracted/wii/shopping_course/course_model.brres
-python3 -I tools/model/convert_model.py extracted/wii/shopping_course/course_model.brres tmp/prop-actor/model/part.bfres.zs CmnObj_CMallPart000 CmnObj_CMallPart000_A 75.645 20.022 208.484 -90 --kmp extracted/wii/shopping_course/course.kmp
+cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- textures extracted/mod/model extracted/wii/shopping_course/course_model.brres
+cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- model extracted/wii/shopping_course/course_model.brres tmp/prop-actor/model/part.bfres.zs CmnObj_CMallPart000 CmnObj_CMallPart000_A 75.645 20.022 208.484 -90 --kmp extracted/wii/shopping_course/course.kmp
 ```
 
-- Textures become Switch 2 BNTX files named `Stage_CoconutMall_<wii name>_Alb`, and the model's materials refer to them by that name. The `Stage_CoconutMall` prefix is set in [`convert_textures.py`](../tools/model/convert_textures.py); change it for another course so texture names don't collide.
-- The model is scaled by 0.012, the Wii-to-Switch ratio measured on Moo Moo Meadows, which exists in both games ([`tools/kmp/scale.py`](../tools/kmp/scale.py)).
+- Textures become Switch 2 BNTX files named `Stage_CoconutMall_<wii name>_Alb`, and the model's materials refer to them by that name. The `Stage_CoconutMall` prefix is set in `switch_tex_name` in [`convert.rs`](../tools/prop-actor/src/convert.rs); change it for another course so texture names don't collide.
+- The model is scaled by 0.012, the Wii-to-Switch ratio measured on Moo Moo Meadows, which exists in both games (`prop-actor scale WII.kmp COURSE.bcett.byml.zs` compares a Wii route with a Mario Kart World one).
 - The anchor and yaw move the Wii start line (the KMP's first `KTPT` point) to a point in the actor's own frame. The values above put it on Moo Moo Meadows' start line when the actor sits at Moo Moo's stage origin, (-15, 310, -1235).
 - The model file and model names follow the game's `Model/<File>.<Model>.bfres.zs` pattern. Name them after the actor that will draw them, `CmnObj_<Part>` and `CmnObj_<Part>_A`.
 

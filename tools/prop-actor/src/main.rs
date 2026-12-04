@@ -1,7 +1,17 @@
 //! Builds a LayeredFS mod that adds one custom prop actor (a model with its textures) to a
 //! course, registered in the 1.8.0 GymlArchive packs and RSDB the way GBA Peach Circuit
 //! registers its track parts for 1.0.0. Its entries serve as the template.
+//!
+//! The `textures`, `model`, `kmp` and `scale` subcommands convert a Mario Kart Wii course's
+//! files for it.
 
+mod bfres_writer;
+mod bntx_writer;
+mod brres;
+mod convert;
+mod kmp;
+mod le;
+mod resdic;
 mod sarc;
 
 use glam::Vec3;
@@ -174,6 +184,14 @@ struct Bounds {
 }
 
 fn main() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("textures") => return convert::textures(&args[1..]),
+        Some("model") => return convert::model(&args[1..]),
+        Some("kmp") => return convert::kmp_report(&args[1..]),
+        Some("scale") => return convert::scale(&args[1..]),
+        _ => {}
+    }
     let a = parse_args()?;
     let actor = format!("CmnObj_{}_A_00", a.part);
     let template_actor = format!("CmnObj_{TEMPLATE_PART}_A_00");
