@@ -1,0 +1,447 @@
+//! Builds a LayeredFS mod that adds one custom prop actor (a model with its textures) to a
+//! course, registered in the 1.8.0 GymlArchive packs and RSDB the way GBA Peach Circuit
+//! registers its track parts for 1.0.0. Its entries serve as the template.
+
+mod sarc;
+
+use glam::Vec3;
+use mkwtrack::{
+    byml::{self, Byml},
+    catalog::Catalog,
+    doc::Document,
+    io::{compress, read_file},
+    restbl::ResourceSizeTable,
+    workspace::Workspace,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const TEMPLATE_PART: &str = "CTrkPart000";
+const PACKS: [&str; 6] = [
+    "actor_general_format",
+    "actorinfo_general_format",
+    "fmdbsummary_general_format",
+    "modelinfo_general_format",
+    "phive_general_format",
+    "phwe_general_format",
+];
+
+struct Args {
+    romfs: PathBuf,
+    template: PathBuf,
+    model: PathBuf,
+    tex: PathBuf,
+    part: String,
+    course: String,
+    at: Vec3,
+    yaw: f32,
+    out: PathBuf,
+    place: bool,
+    physics: bool,
+}
+
+fn parse_args() -> Result<Args> {
+    let home = PathBuf::from(env::var("HOME")?);
+    let mut a = Args {
+        romfs: home.join("Games/MKW Dump/updates/917504/romfs"),
+        template: home.join("Games/GBAPeachCircuit/romfs"),
+        model: PathBuf::new(),
+        tex: PathBuf::new(),
+        part: "CMallPart000".into(),
+        course: "Banc/Race_MooMooFarm_A_00[Game03].bcett.byml.zs".into(),
+        at: Vec3::ZERO,
+        yaw: 0.0,
+        out: PathBuf::from("tmp/prop-actor/mods/CoconutProp"),
+        place: true,
+        physics: false,
+    };
+    let mut it = env::args().skip(1);
+    while let Some(flag) = it.next() {
+        if flag == "--no-place" || flag == "--keep-physics" {
+            a.place &= flag != "--no-place";
+            a.physics |= flag == "--keep-physics";
+            continue;
+        }
+        let v = it.next().ok_or("missing option value")?;
+        match flag.as_str() {
+            "--romfs" => a.romfs = v.into(),
+            "--template" => a.template = v.into(),
+            "--model" => a.model = v.into(),
+            "--tex" => a.tex = v.into(),
+            "--part" => a.part = v,
+            "--course" => a.course = v,
+            "--at" => {
+                let n: Vec<f32> = v.split(',').map(str::parse).collect::<std::result::Result<_, _>>()?;
+                a.at = Vec3::from_slice(n.get(..3).ok_or("--at wants x,y,z")?);
+            }
+            "--yaw" => a.yaw = v.parse::<f32>()?.to_radians(),
+            "--out" => a.out = v.into(),
+            _ => return Err(format!("unknown option {flag}").into()),
+        }
+    }
+    if a.model.as_os_str().is_empty() || a.tex.as_os_str().is_empty() {
+        return Err("usage: prop-actor --model PART.bfres.zs --tex TEXDIR [--at x,y,z] [--yaw deg] [--part NAME] [--course REL] [--out MODDIR]".into());
+    }
+    Ok(a)
+}
+
+fn rename(b: &mut Byml, from: &str, to: &str) {
+    match b {
+        Byml::Str(s) => *s = s.replace(from, to),
+        Byml::Array(v) => v.iter_mut().for_each(|x| rename(x, from, to)),
+        Byml::Map(m) => {
+            let old = std::mem::take(m);
+            for (k, mut v) in old {
+                rename(&mut v, from, to);
+                m.insert(k.replace(from, to), v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strings<'a>(b: &'a Byml, out: &mut Vec<&'a str>) {
+    match b {
+        Byml::Str(s) => out.push(s),
+        Byml::Array(v) => v.iter().for_each(|x| strings(x, out)),
+        Byml::Map(m) => m.values().for_each(|x| strings(x, out)),
+        _ => {}
+    }
+}
+
+/// Overwrite a vector field, keeping its shape: a map of X/Y/Z or an array.
+fn set_vec(b: &mut Byml, key: &str, v: [f32; 3]) -> Result<()> {
+    let field = b.get_mut(key).ok_or_else(|| format!("template has no {key}"))?;
+    match field {
+        Byml::Map(m) => {
+            for (k, x) in ["X", "Y", "Z"].iter().zip(v) {
+                m.insert((*k).into(), Byml::F32(x));
+            }
+        }
+        Byml::Array(a) => *a = v.iter().map(|&x| Byml::F32(x)).collect(),
+        _ => return Err(format!("{key} is neither a map nor an array").into()),
+    }
+    Ok(())
+}
+
+fn set_number(b: &mut Byml, key: &str, v: f64) -> Result<()> {
+    let field = b.get_mut(key).ok_or_else(|| format!("template has no {key}"))?;
+    *field = match field {
+        Byml::F32(_) => Byml::F32(v as f32),
+        Byml::F64(_) => Byml::F64(v),
+        Byml::I32(_) => Byml::I32(v.round() as i32),
+        Byml::U32(_) => Byml::U32(v.round() as u32),
+        _ => return Err(format!("{key} is not a number").into()),
+    };
+    Ok(())
+}
+
+/// The romfs-relative file a `Work/...gyml` reference names inside the GymlArchive packs.
+fn pack_entry(reference: &str) -> Option<String> {
+    let rest = reference.strip_prefix("Work/")?;
+    let rest = rest.strip_suffix(".gyml")?;
+    Some(format!("{rest}.bgyml"))
+}
+
+fn find_file(dir: &Path, prefix: &str) -> Result<PathBuf> {
+    let mut hits: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix)))
+        .collect();
+    hits.sort();
+    hits.pop().ok_or_else(|| format!("no {prefix}* in {}", dir.display()).into())
+}
+
+fn rel_of(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).unwrap().to_string_lossy().into_owned()
+}
+
+struct Bounds {
+    min: [f32; 3],
+    max: [f32; 3],
+    parts: usize,
+}
+
+fn main() -> Result<()> {
+    let a = parse_args()?;
+    let actor = format!("CmnObj_{}_A_00", a.part);
+    let template_actor = format!("CmnObj_{TEMPLATE_PART}_A_00");
+    let mod_root = a.out.join("romfs");
+    fs::create_dir_all(&mod_root)?;
+    let mut sizes: BTreeMap<String, (usize, Option<PathBuf>)> = BTreeMap::new();
+
+    // Model and textures.
+    let model_rel = format!("Model/CmnObj_{0}.CmnObj_{0}_A.bfres.zs", a.part);
+    let raw_model = fs::read(&a.model)?;
+    let model_bytes = read_file(&a.model)?.len();
+    let model = mkwtrack::bfres::load_model(&read_file(&a.model)?)?;
+    let bounds = Bounds { min: model.min, max: model.max, parts: model.parts.len() };
+    fs::create_dir_all(mod_root.join("Model"))?;
+    fs::write(mod_root.join(&model_rel), &raw_model)?;
+    sizes.insert(model_rel.clone(), (model_bytes, None));
+    fs::create_dir_all(mod_root.join("Tex"))?;
+    for e in fs::read_dir(&a.tex)? {
+        let p = e?.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        if !name.ends_with(".bntx.zs") {
+            continue;
+        }
+        let rel = format!("Tex/{name}");
+        fs::copy(&p, mod_root.join(&rel))?;
+        sizes.insert(rel, (read_file(&p)?.len(), None));
+    }
+    if a.physics {
+        let shape = |part: &str| format!("Phive/Shape/Dcc/CmnObj_{part}_A.Nin_Ounce_NVN2.bphsh.zs");
+        let rel = shape(&a.part);
+        fs::create_dir_all(mod_root.join("Phive/Shape/Dcc"))?;
+        fs::copy(a.template.join(shape(TEMPLATE_PART)), mod_root.join(&rel))?;
+        sizes.insert(rel.clone(), (read_file(&mod_root.join(&rel))?.len(), None));
+    }
+    let (min, max) = (Vec3::from(bounds.min), Vec3::from(bounds.max));
+    let center = (min + max) / 2.0;
+    let radius = (max - min).length() / 2.0;
+    println!(
+        "model {model_rel}: {} parts, min {min:?}, max {max:?}, radius {radius:.1}",
+        bounds.parts
+    );
+
+    // GymlArchive entries.
+    let gyml_dir = a.romfs.join("System/GymlArchive");
+    let template_gyml = a.template.join("System/GymlArchive");
+    let mut known: BTreeSet<String> = BTreeSet::new();
+    let mut added_refs: Vec<String> = vec![];
+    let mut packs_out = vec![];
+    let packs = if a.physics { &PACKS[..] } else { &PACKS[..4] };
+    for &pack in packs {
+        let vanilla_path = find_file(&gyml_dir, &format!("{pack}.Product_"))?;
+        let template_path = find_file(&template_gyml, &format!("{pack}.Product_"))?;
+        let vanilla_raw = read_file(&vanilla_path)?;
+        let mut files = mkwtrack::sarc::read(&vanilla_raw)?;
+        let template_files = mkwtrack::sarc::read(&read_file(&template_path)?)?;
+        let mut added = 0;
+        for (name, data) in &template_files {
+            if !name.contains(TEMPLATE_PART) {
+                continue;
+            }
+            let (mut root, version) = byml::from_bytes(data)?;
+            rename(&mut root, TEMPLATE_PART, &a.part);
+            match pack {
+                "actor_general_format" => {
+                    if !a.physics {
+                        if let Some(Byml::Map(c)) = root.get_mut("Components") {
+                            c.remove("PhysicsRef");
+                        }
+                    }
+                }
+                "actorinfo_general_format" => {
+                    set_vec(&mut root, "ModelAABBMin", bounds.min)?;
+                    set_vec(&mut root, "ModelAABBMax", bounds.max)?;
+                    set_vec(&mut root, "ModelCenter", center.into())?;
+                    set_number(&mut root, "ModelRadius", radius as f64)?;
+                    set_number(&mut root, "ActorRadius", radius as f64 + 10.0)?;
+                    let reach = (4.0 * radius as f64).max(4000.0);
+                    set_number(&mut root, "CalcDist", reach)?;
+                    set_number(&mut root, "LoadDist", reach)?;
+                    set_number(&mut root, "ModelSubMeshCount", bounds.parts as f64)?;
+                    if let Some(heap) = root.get_mut("RenderModelHeapSize") {
+                        // Scale the template's model heap by model size.
+                        let template_model = a.template.join(format!(
+                            "Model/CmnObj_{TEMPLATE_PART}.CmnObj_{TEMPLATE_PART}_A.bfres.zs"
+                        ));
+                        let ratio = model_bytes as f64 / read_file(&template_model)?.len() as f64;
+                        let old = heap.get("Default").and_then(Byml::as_f64).unwrap_or(0.0);
+                        set_number(heap, "Default", (old * ratio * 1.25 / 256.0).ceil() * 256.0)?;
+                    }
+                }
+                "fmdbsummary_general_format" => {
+                    set_vec(&mut root, "BoundingMin", bounds.min)?;
+                    set_vec(&mut root, "BoundingMax", bounds.max)?;
+                    set_vec(&mut root, "SphereBBCenter", center.into())?;
+                    set_number(&mut root, "SphereBBRadius", radius as f64)?;
+                    set_number(&mut root, "SubmeshNum", bounds.parts as f64)?;
+                }
+                _ => {}
+            }
+            let mut refs = vec![];
+            strings(&root, &mut refs);
+            added_refs.extend(refs.iter().filter(|s| s.starts_with("Work/Gyml") || s.starts_with("Work/Phive")).map(|s| s.to_string()));
+            let new_name = name.replace(TEMPLATE_PART, &a.part);
+            println!("{pack}: {new_name}");
+            files.insert(new_name, byml::to_bytes(&root, version, false)?);
+            added += 1;
+        }
+        if added == 0 {
+            return Err(format!("template {pack} has no {TEMPLATE_PART} entry").into());
+        }
+        known.extend(files.keys().cloned());
+        // Paths a shipped actor also names resolve outside the packs (BancGParam does).
+        for (name, data) in &files {
+            if name.contains("CmnObj_JumpFloor002") {
+                let mut refs = vec![];
+                let (root, _) = byml::from_bytes(data)?;
+                strings(&root, &mut refs);
+                known.extend(refs.iter().filter_map(|r| r.strip_prefix("Work/").map(|_| r.to_string())));
+            }
+        }
+        let built = sarc::build(&files, sarc::alignment(&vanilla_raw));
+        let rel = format!("System/GymlArchive/{}", vanilla_path.file_name().unwrap().to_string_lossy());
+        sizes.insert(rel.clone(), (built.len(), Some(vanilla_path.clone())));
+        packs_out.push((rel, built));
+    }
+    // References may also point into packs this tool leaves alone.
+    for e in fs::read_dir(&gyml_dir)? {
+        let p = e?.path();
+        if packs.iter().any(|k| p.file_name().unwrap().to_string_lossy().starts_with(&format!("{k}."))) {
+            continue;
+        }
+        if let Ok(files) = mkwtrack::sarc::read(&read_file(&p)?) {
+            known.extend(files.into_keys());
+        }
+    }
+    let missing: Vec<&String> = added_refs
+        .iter()
+        .filter(|r| !known.contains(*r) && pack_entry(r).is_some_and(|e| !known.contains(&e)))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!("the new entries reference files 1.8.0 lacks: {missing:?}").into());
+    }
+    for (rel, built) in &packs_out {
+        fs::create_dir_all(mod_root.join(rel).parent().unwrap())?;
+        fs::write(mod_root.join(rel), compress(built)?)?;
+    }
+
+    // RSDB actor row.
+    let rsdb_path = find_file(&a.romfs.join("RSDB"), "Actor.Product.")?;
+    let (mut table, version) = byml::from_bytes(&read_file(&rsdb_path)?)?;
+    let (template_table, _) =
+        byml::from_bytes(&read_file(&find_file(&a.template.join("RSDB"), "Actor.Product.")?)?)?;
+    let row_id = |r: &Byml| r.get("__RowId").and_then(Byml::as_str).unwrap_or("").to_string();
+    let mut row = template_table
+        .as_array()
+        .ok_or("template RSDB Actor is not an array")?
+        .iter()
+        .find(|r| row_id(r).contains(&template_actor))
+        .ok_or("template RSDB Actor has no row for the part")?
+        .clone();
+    rename(&mut row, TEMPLATE_PART, &a.part);
+    let rows = table.as_array_mut().ok_or("RSDB Actor is not an array")?;
+    let id = row_id(&row);
+    rows.retain(|r| row_id(r) != id);
+    let sorted = rows.windows(2).all(|w| row_id(&w[0]) <= row_id(&w[1]));
+    if sorted {
+        let at = rows.partition_point(|r| row_id(r) < id);
+        rows.insert(at, row);
+    } else {
+        rows.push(row);
+    }
+    println!("RSDB Actor: {id} ({} rows, {})", rows.len(), if sorted { "sorted by __RowId" } else { "appended" });
+    let rsdb_rel = rel_of(&a.romfs, &rsdb_path);
+    let rsdb_bytes = byml::to_bytes(&table, version, false)?;
+    sizes.insert(rsdb_rel.clone(), (rsdb_bytes.len(), Some(rsdb_path.clone())));
+    fs::create_dir_all(mod_root.join("RSDB"))?;
+    fs::write(mod_root.join(&rsdb_rel), compress(&rsdb_bytes)?)?;
+
+    // Place the part in the course, from GBA Peach Circuit's placement entry.
+    if a.place {
+        place(&a, &actor, &template_actor)?;
+    }
+    write_sizes(&a, &mod_root, &sizes)?;
+    println!("{}", a.out.display());
+    Ok(())
+}
+
+fn place(a: &Args, actor: &str, template_actor: &str) -> Result<()> {
+    let (resident, _) = byml::from_bytes(&read_file(
+        &a.template.join("Banc/World_Game03/WorldResident.bcett.byml.zs"),
+    )?)?;
+    let mut placed = resident
+        .array("Actors")
+        .iter()
+        .find(|x| x.str_or("Name", "") == template_actor)
+        .ok_or("template WorldResident does not place the part")?
+        .clone();
+    rename(&mut placed, TEMPLATE_PART, &a.part);
+    let mods_root = a.out.parent().ok_or("--out needs a parent folder")?.to_path_buf();
+    let mod_name = a.out.file_name().ok_or("--out needs a name")?.to_string_lossy().into_owned();
+    let workspace = Workspace { romfs: a.romfs.clone(), mods_root: mods_root.clone() };
+    let catalog = Catalog::load(&a.romfs, &mods_root.join("../catalog-cache"), &|line| eprintln!("{line}"))?;
+    let mut document = Document::new(workspace.load(&a.course, None)?);
+    let hash = document
+        .add_actor(&catalog, "CmnObj_ItemBox000_A_00", a.at, a.yaw)
+        .ok_or("item box missing from catalog")?;
+    let slot = document
+        .actors_mut()
+        .iter_mut()
+        .find(|x| x.get("Hash").and_then(Byml::as_u64) == Some(hash))
+        .ok_or("added actor not found")?;
+    for key in ["Hash", "InstanceId", "Translate", "Rotate"] {
+        placed.insert(key, slot.get(key).cloned().ok_or("added actor lacks a field")?);
+    }
+    // World files name each actor's area: take it from the nearest actor already there.
+    // Race files have none. The template's SRTHash is for its own transform.
+    placed.remove("AreaName");
+    let near = document
+        .actors()
+        .iter()
+        .filter(|x| x.get("AreaName").is_some())
+        .min_by(|p, q| {
+            let d = |x: &Byml| Vec3::from(byml::vec3(x.get("Translate"), [0.0; 3])).distance(a.at);
+            d(p).total_cmp(&d(q))
+        })
+        .and_then(|x| x.get("AreaName").cloned());
+    if let Some(area) = near {
+        println!("AreaName {:?}", area.as_str());
+        placed.insert("AreaName", area);
+    }
+    let slot = document
+        .actors_mut()
+        .iter_mut()
+        .find(|x| x.get("Hash").and_then(Byml::as_u64) == Some(hash))
+        .ok_or("added actor not found")?;
+    match slot.get("SRTHash").cloned() {
+        Some(h) => placed.insert("SRTHash", h),
+        None => {
+            placed.remove("SRTHash");
+        }
+    }
+    *slot = placed;
+    document.reindex();
+    let saved = workspace.save(&document.file, &document.root, document.pad.as_ref(), &mod_name, &document.deleted, Some(&catalog));
+    for line in saved.notes.iter().chain(&saved.warnings) {
+        println!("save: {line}");
+    }
+    if !saved.ok {
+        return Err(saved.errors.join(", ").into());
+    }
+    println!("{} at {:?}, yaw {:.1}", actor, a.at, a.yaw.to_degrees());
+    Ok(())
+}
+
+fn write_sizes(a: &Args, mod_root: &Path, sizes: &BTreeMap<String, (usize, Option<PathBuf>)>) -> Result<()> {
+    // Size table: new files get GBA Peach Circuit's margin, grown files keep vanilla's.
+    let table_path = find_file(&a.romfs.join("System/Resource"), "ResourceSizeTable.")?;
+    let table_rel = rel_of(&a.romfs, &table_path);
+    let mod_table = mod_root.join(&table_rel);
+    let source = if mod_table.is_file() { mod_table.clone() } else { table_path.clone() };
+    let mut rst = ResourceSizeTable::parse(&read_file(&source)?)?;
+    let vanilla_rst = ResourceSizeTable::parse(&read_file(&table_path)?)?;
+    for (rel, (bytes, vanilla)) in sizes {
+        let entry = match vanilla {
+            Some(p) => {
+                let old = vanilla_rst.get(rel).ok_or_else(|| format!("vanilla size table lacks {rel}"))? as usize;
+                old + bytes.saturating_sub(read_file(p)?.len()) + 4096
+            }
+            None => bytes * 5 / 4 + 16416,
+        };
+        rst.set(rel, (entry.div_ceil(32) * 32) as u32);
+    }
+    fs::create_dir_all(mod_table.parent().unwrap())?;
+    fs::write(&mod_table, compress(&rst.to_bytes())?)?;
+    println!("size table: {} entries set", sizes.len());
+    Ok(())
+}

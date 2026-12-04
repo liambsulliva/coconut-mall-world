@@ -207,6 +207,7 @@ fn run(out: &Path, course: &str, module: Option<&Path>) -> Result<()> {
     let mut polls = 0;
     let mut saved = 0;
     let mut course_seen = false;
+    let mut intro_at = None;
     let mut hud_frames = 0;
     // OCR often cuts the intro's course name short ("moo mo"), so match its first 6 characters.
     let key: String = course.to_lowercase().chars().take(6).collect();
@@ -237,6 +238,10 @@ fn run(out: &Path, course: &str, module: Option<&Path>) -> Result<()> {
             saved += 1;
         }
         course_seen |= text.contains(&key) && !text.contains("cup") && !text.contains("grand prix");
+        if course_seen && intro_at.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(120) {
+            fs::copy(&frame, out.join(format!("frame-{saved:03}.png")))?;
+            return Err("The course never finished loading (no race HUD 120 seconds after its title)".into());
+        }
         hud_frames = if race_hud(&frame)? { hud_frames + 1 } else { 0 };
         if course_seen && hud_frames >= 2 {
             fs::copy(&frame, out.join(format!("frame-{saved:03}.png")))?;
