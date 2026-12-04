@@ -1,9 +1,10 @@
-use serde_json::json;
-use std::os::unix::process::ExitStatusExt;
+use serde_json::{json, Value};
 use std::{
     env,
     error::Error,
     fs,
+    io::{BufRead, BufReader, Write},
+    net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread::sleep,
@@ -39,39 +40,6 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn input_script(route: &str) -> Result<String> {
-    let mut events = Vec::new();
-    let mut press = |time: usize, keys: &[i32]| {
-        for code in keys {
-            events.push(format!("{time}:{code}"));
-        }
-        for code in keys {
-            let duration = if (79..=82).contains(code) { "12" } else { "5" };
-            events.push(format!("{time}.{duration}:-{code}"));
-        }
-    };
-    for time in (10..=30).step_by(10) {
-        press(time, &[9, 11]);
-    }
-    let mut time = 42;
-    for step in route.split(',').chain(std::iter::repeat("a").take(12)) {
-        let key = match step {
-            "a" => Some(4),
-            "up" => Some(82),
-            "down" => Some(81),
-            "left" => Some(80),
-            "right" => Some(79),
-            "wait" => None,
-            other => return Err(format!("Unknown route step {other}").into()),
-        };
-        if let Some(code) = key {
-            press(time, &[code]);
-        }
-        time += 5;
-    }
-    Ok(events.join(","))
-}
-
 fn race_hud(path: &Path) -> Result<bool> {
     let frame = image::open(path)?.into_rgb8();
     let width = frame.width();
@@ -101,7 +69,78 @@ fn race_hud(path: &Path) -> Result<bool> {
         && (0.05..0.2).contains(&fraction(150, 650, 110, 40, false)))
 }
 
-fn run(out: &Path, course: &str, module: Option<&Path>, route: &str) -> Result<()> {
+struct Debug(BufReader<TcpStream>);
+impl Debug {
+    fn connect(port: u16, guest: &mut Guest) -> Result<Self> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = guest.0.try_wait()? {
+                return Err(format!("eden-cli exited with {status}").into());
+            }
+            if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
+                stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+                return Ok(Self(BufReader::new(stream)));
+            }
+            if start.elapsed() > Duration::from_secs(60) {
+                return Err("The debug server did not start within 60 seconds".into());
+            }
+            sleep(Duration::from_millis(250));
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let line = json!({"method": method, "params": params}).to_string() + "\n";
+        self.0.get_mut().write_all(line.as_bytes())?;
+        let mut reply = String::new();
+        self.0.read_line(&mut reply)?;
+        let mut reply: Value = serde_json::from_str(&reply)?;
+        if let Some(error) = reply.get("error").and_then(Value::as_str) {
+            return Err(format!("{method}: {error}").into());
+        }
+        Ok(reply["result"].take())
+    }
+
+    fn press(&mut self, buttons: &[&str]) -> Result<()> {
+        self.call("input", json!({"buttons": buttons, "frames": 5}))?;
+        Ok(())
+    }
+}
+
+// The driver reaches only a cup's first race.
+fn cup_for(course: &str) -> Option<&'static str> {
+    Some(match course.to_lowercase().as_str() {
+        "mario bros. circuit" => "mushroom cup",
+        "desert hills" => "flower cup",
+        "dk pass" => "star cup",
+        "koopa troopa beach" => "shell cup",
+        "peach beach" => "banana cup",
+        "cheep cheep falls" => "leaf cup",
+        "moo moo meadows" => "lightning cup",
+        _ => return None,
+    })
+}
+
+// The buttons for the screen the OCR text shows, or None while it loads or animates.
+fn next_press(text: &str, cup: &str, idle: Duration) -> Option<&'static [&'static str]> {
+    let has = |s| text.contains(s);
+    if has("to start") {
+        Some(&["L", "R"])
+    } else if has("start grand prix?") || (has("single player") && has("free roam")) {
+        Some(&["A"])
+    } else if has("grand prix") && has("time trials") {
+        Some(&["A"])
+    } else if has(" cup") && !has("grand prix") {
+        Some(if has(cup) { &["A"] } else { &["Right"] })
+    } else if idle > Duration::from_secs(4) {
+        // Character and kart select show little text, so confirm whatever is highlighted.
+        Some(&["A"])
+    } else {
+        None
+    }
+}
+
+fn run(out: &Path, course: &str, module: Option<&Path>) -> Result<()> {
+    let cup = cup_for(course).ok_or("No menu route for this course; pick the first race of a cup")?;
     let user = PathBuf::from(env::var("HOME")?);
     let template = user.join(".local/share/lichii");
     let home = out.join("home");
@@ -137,16 +176,16 @@ fn run(out: &Path, course: &str, module: Option<&Path>, route: &str) -> Result<(
         }
         copy_dir(dir, &data.join("load").join(TITLE).join("test"))?;
     }
-    let helper = out.join("capture");
+    let helper = out.join("ocr");
     let status = Command::new("swiftc")
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/capture.swift"))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/ocr.swift"))
         .arg("-o")
         .arg(&helper)
         .status()?;
     if !status.success() {
-        return Err("Could not compile the window capture helper".into());
+        return Err("Could not compile the OCR helper".into());
     }
-    let script = input_script(route)?;
+    let port = 40000 + (std::process::id() % 20000) as u16;
     let log = fs::File::create(out.join("emulator.log"))?;
     let mut guest = Guest(
         Command::new(CLI)
@@ -156,65 +195,75 @@ fn run(out: &Path, course: &str, module: Option<&Path>, route: &str) -> Result<(
             .env("XDG_DATA_HOME", home.join(".local/share"))
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_CACHE_HOME", home.join(".cache"))
-            .env("EDEN_NX2_KEY_SCRIPT", script)
+            .env("EDEN_NX2_DEBUG_SERVER", format!("127.0.0.1:{port}"))
             .stdout(log.try_clone()?)
             .stderr(log)
             .stdin(Stdio::null())
             .spawn()?,
     );
+    let mut debug = Debug::connect(port, &mut guest)?;
     let start = Instant::now();
-    let mut step = 0;
+    let mut last_press = Instant::now();
+    let mut polls = 0;
+    let mut saved = 0;
     let mut course_seen = false;
     let mut hud_frames = 0;
-    while start.elapsed() < Duration::from_secs(480) {
-        sleep(Duration::from_secs(5));
+    // OCR often cuts the intro's course name short ("moo mo"), so match its first 6 characters.
+    let key: String = course.to_lowercase().chars().take(6).collect();
+    while start.elapsed() < Duration::from_secs(300) {
         if let Some(status) = guest.0.try_wait()? {
             return Err(format!("eden-cli exited with {status}").into());
         }
-        let frame = out.join(format!("frame-{step:03}.png"));
-        let shot = Command::new(&helper)
-            .arg(guest.0.id().to_string())
-            .arg(&frame)
-            .output()?;
-        if shot.status.code() == Some(3) || shot.status.signal() == Some(14) {
-            eprintln!("Capture unavailable at {} seconds", start.elapsed().as_secs());
-            hud_frames = 0;
-            continue;
+        let shot = match debug.call("screenshot", json!({"save": true, "timeout_s": 5})) {
+            Ok(shot) => shot,
+            Err(error) if error.to_string().contains("no frame was presented") => continue,
+            Err(error) => return Err(error),
+        };
+        let frame = out.join("latest.png");
+        fs::rename(shot["path"].as_str().ok_or("screenshot gave no path")?, &frame)?;
+        let ocr = Command::new(&helper).arg(&frame).output()?;
+        if !ocr.status.success() {
+            return Err(format!("OCR failed: {}", String::from_utf8_lossy(&ocr.stderr)).into());
         }
-        if !shot.status.success() {
-            return Err(format!(
-                "Window capture failed ({}): {}",
-                shot.status,
-                String::from_utf8_lossy(&shot.stderr)
-            )
-            .into());
+        let text = String::from_utf8_lossy(&ocr.stdout)
+            .to_lowercase()
+            .replace('\n', " / ");
+        polls += 1;
+        // Keep about one frame in five for the contact sheet.
+        if polls % 5 == 1 {
+            let kept = out.join(format!("frame-{saved:03}.png"));
+            fs::copy(&frame, &kept)?;
+            fs::write(kept.with_extension("txt"), &text)?;
+            saved += 1;
         }
-        let text = String::from_utf8_lossy(&shot.stdout).to_lowercase();
-        fs::write(frame.with_extension("txt"), &*text)?;
-        eprintln!(
-            "Captured frame {step} at {} seconds",
-            start.elapsed().as_secs()
-        );
-        step += 1;
-        let intro = text.contains(&course.to_lowercase())
-            && !text.contains("cup")
-            && !text.contains("grand prix");
-        course_seen |= intro;
-        eprintln!(
-            "OCR: {}",
-            text.lines().take(10).collect::<Vec<_>>().join(" / ")
-        );
-        let lap = race_hud(&frame)?;
-        hud_frames = if lap { hud_frames + 1 } else { 0 };
+        course_seen |= text.contains(&key) && !text.contains("cup") && !text.contains("grand prix");
+        hud_frames = if race_hud(&frame)? { hud_frames + 1 } else { 0 };
         if course_seen && hud_frames >= 2 {
+            fs::copy(&frame, out.join(format!("frame-{saved:03}.png")))?;
             let logs = fs::read(out.join("emulator.log"))?;
             let patched =
                 String::from_utf8_lossy(&logs).contains("LayeredFS patches applied successfully");
             if patched != module.is_some() {
                 return Err("LayeredFS log disagrees with selected mod".into());
             }
+            eprintln!("Race HUD at {} seconds", start.elapsed().as_secs());
             return Ok(());
         }
+        if !course_seen && hud_frames == 0 {
+            if let Some(buttons) = next_press(&text, cup, last_press.elapsed()) {
+                eprintln!(
+                    "{:>4}s {} on: {}",
+                    start.elapsed().as_secs(),
+                    buttons.join("+"),
+                    text.chars().take(100).collect::<String>()
+                );
+                debug.press(buttons)?;
+                last_press = Instant::now();
+                sleep(Duration::from_millis(900));
+                continue;
+            }
+        }
+        sleep(Duration::from_millis(300));
     }
     Err("Timed out waiting for the selected course and lap counter".into())
 }
@@ -223,13 +272,11 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let mut course = "Moo Moo Meadows".to_string();
     let mut module = None;
-    let mut route = None;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or("Missing option value")?;
         match flag.as_str() {
             "--course" => course = value,
             "--mod" => module = Some(PathBuf::from(value)),
-            "--route" => route = Some(value),
             _ => return Err(format!("Unknown option {flag}").into()),
         }
     }
@@ -239,18 +286,7 @@ fn main() -> Result<()> {
     let out = root.join(format!("run-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&out)?;
     eprintln!("{}", out.display());
-    let default_route = match course.to_lowercase().as_str() {
-        "moo moo meadows" => "a,a,a,a,right,right,right,right,right,right",
-        "mario bros. circuit" => "a,a,a,a",
-        _ if route.is_some() => "",
-        _ => return Err("Pass --route for a course without a built-in route".into()),
-    };
-    let mut result = run(
-        &out,
-        &course,
-        module.as_deref(),
-        route.as_deref().unwrap_or(default_route),
-    );
+    let mut result = run(&out, &course, module.as_deref());
     let mut frames = fs::read_dir(&out)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|ext| ext == "png"))
