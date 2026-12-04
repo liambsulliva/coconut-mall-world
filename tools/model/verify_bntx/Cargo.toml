@@ -1,0 +1,7 @@
+[package]
+name = "verify-bntx"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+mkwtrack = { path = "../../../vendor/TrackStudioWorld/core" }
