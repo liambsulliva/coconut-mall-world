@@ -504,8 +504,12 @@ pub fn build(file_name: &str, model_name: &str, parts: &[Part], donor: &Donor) -
         let submesh_arr = b.reserve(LODS * 0x08, 8);
         let idx_size_arr = b.reserve(LODS * 0x10, 8);
         let bbox = b.reserve(24 * 2 * LODS, 8);
-        let bsphere = b.reserve(4 * LODS, 8);
+        // One bounding sphere for the shape: centre and radius.
+        let bsphere = b.reserve(16, 8);
         let (center, extent, radius) = bounds(&part.positions);
+        for (j, v) in center.iter().chain([&radius]).enumerate() {
+            put_f32(&mut b.buf, bsphere + 4 * j, *v as f32);
+        }
         for lod in 0..LODS {
             let mesh = mesh_arr + lod * 0x38;
             let submesh = submesh_arr + lod * 0x08;
@@ -517,7 +521,6 @@ pub fn build(file_name: &str, model_name: &str, parts: &[Part], donor: &Donor) -
                     put_f32(&mut b.buf, bbox + (lod * 2 + k) * 24 + 4 * j, *v as f32);
                 }
             }
-            put_f32(&mut b.buf, bsphere + lod * 4, radius as f32);
             b.write_ptr(mesh, submesh);
             mempool_sites.push(mesh + 0x08);
             b.write_ptr(mesh + 0x10, mesh_gfx_arr + lod * 0x48);
