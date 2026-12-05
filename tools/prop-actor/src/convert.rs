@@ -305,7 +305,7 @@ pub fn model(args: &[String]) -> Result<()> {
                     let nz = e1[0] * e2[1] - e1[1] * e2[0];
                     let len = (nx * nx + ny * ny + nz * nz).sqrt();
                     let min_y = p0[1].min(p1[1]).min(p2[1]);
-                    if len > 1e-6 && (ny / len).abs() > 0.35 && min_y > 12.0 {
+                    if len > 1e-6 && (ny / len).abs() > 0.35 && (min_y > 12.0 || (ny / len).abs() > 0.995) {
                         kept.extend_from_slice(tri);
                     }
                 }
