@@ -117,6 +117,39 @@ pub fn parse(d: &[u8]) -> Result<Kmp, String> {
     Ok(Kmp { sections })
 }
 
+/// Parse `POTI` (object route point lists) from a KMP file.
+pub fn parse_poti(d: &[u8]) -> Result<Vec<Vec<[f64; 3]>>, String> {
+    if d.get(..4) != Some(b"RKMD") {
+        return Err("not a KMP file".into());
+    }
+    let count = u16::from_be_bytes(be(d, 8)?);
+    let header = u16::from_be_bytes(be(d, 10)?) as usize;
+    for i in 0..count as usize {
+        let off = header + u32::from_be_bytes(be(d, 0x10 + i * 4)?) as usize;
+        if &be::<4>(d, off)? != b"POTI" {
+            continue;
+        }
+        let n_routes = u16::from_be_bytes(be(d, off + 4)?) as usize;
+        let mut cur = off + 8;
+        let mut routes = Vec::with_capacity(n_routes);
+        for _ in 0..n_routes {
+            let n_pts = u16::from_be_bytes(be(d, cur)?) as usize;
+            cur += 4;
+            let mut pts = Vec::with_capacity(n_pts);
+            for _ in 0..n_pts {
+                let x = f32::from_be_bytes(be(d, cur)?) as f64;
+                let y = f32::from_be_bytes(be(d, cur + 4)?) as f64;
+                let z = f32::from_be_bytes(be(d, cur + 8)?) as f64;
+                pts.push([x, y, z]);
+                cur += 16;
+            }
+            routes.push(pts);
+        }
+        return Ok(routes);
+    }
+    Ok(vec![])
+}
+
 /// Per-axis min and max of a point set.
 pub fn extents(points: impl IntoIterator<Item = [f64; 3]>) -> ([f64; 3], [f64; 3]) {
     let mut lo = [f64::INFINITY; 3];

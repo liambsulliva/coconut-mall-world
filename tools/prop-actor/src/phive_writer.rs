@@ -413,6 +413,16 @@ pub fn build_bphsh(donor_bphsh: &[u8], tris: &[CollisionTri]) -> Result<Vec<u8>>
     if phive.sections.len() < 3 {
         return Err("donor .bphsh has fewer than 3 Phive sections".into());
     }
+    // Append a 4th material slot (tag 3 = dash boost pad, matching CmnObj_DashBoard000_A.bphsh)
+    // when the donor only carries the 3 base entries (road, off-road, wall).
+    if phive.sections[1].len() == 48 && phive.sections[2].len() == 48 {
+        phive.sections[1].extend_from_slice(&[
+            0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        phive.sections[2].extend_from_slice(&[
+            0xFF, 0xFF, 0xFF, 0x1F, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x07, 0x00, 0x00, 0x00, 0x00,
+        ]);
+    }
     let mut tag = Tagfile::parse(&phive.sections[0])?;
 
     let ty_named = |name: &str| -> Result<usize> {

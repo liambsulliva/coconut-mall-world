@@ -38,9 +38,11 @@ That writes `course_model.brres`, `course.kmp`, `course.kcl`, the object `.brres
 - `tools/model/verify_bntx/` and `tools/model/verify_model/`: Rust checks that parse converted `.bntx.zs` and `.bfres.zs` files with `mkwtrack`.
 - `tools/prop-actor/`: unpacks and converts a Wii course, and registers it as a new actor in the game's 1.8.0 tables. Its subcommands:
   - `unpack`: unpacks a Mario Kart Wii `.szs` course archive into its models, KMP, KCL, and `summary.json`.
-  - `textures`: converts Wii `TEX0` textures to Switch 2 BNTX files (`extracted/mod/model/Tex/*.bntx.zs`) and `manifest.json`.
-  - `model`: converts a Wii course `.brres` (plus optional `--skybox` `vrcorn_model.brres`) into a Mario Kart World `.bfres.zs` model, scaled by 0.012 and optionally anchored to the KMP start point.
-  - `collision`: converts a Mario Kart Wii `.kcl` collision mesh into a Switch 2 `.bphsh.zs` Phive `hknpMeshShape` file.
+  - `wbfs-extract`: extracts files from a Wii `.wbfs` image using `MKW_WII_COMMON_KEY` from the environment.
+  - `textures`: converts Wii `TEX0` textures to Switch 2 BNTX files (`extracted/mod/model/Tex/*.bntx.zs`), PBR normal/mix maps, and `manifest.json`.
+  - `model`: converts a Wii course `.brres` (plus optional `--escalator` and `--skybox`) into a Mario Kart World `.bfres.zs` model, scaled by 0.012 and optionally anchored to the KMP start point.
+  - `collision`: converts a Mario Kart Wii `.kcl` (plus optional `--escalator-kcl`) into a Switch 2 `.bphsh.zs` Phive `hknpMeshShape` file with road, off-road, wall, and boost material tags.
+  - `bwav`: converts a Wii DSP-ADPCM `.brstm` track into a Switch 2 `.bwav` audio stream.
   - `kmp` and `scale`: read a Mario Kart Wii KMP file, and compare its route with a Mario Kart World course to measure the Wii-to-Switch scale.
   - `inspect`: prints header, mesh, material, texture, Phive, BYML, and SARC metadata.
 - `tools/emutest-mac/`: macOS Lichii emulator test harness.

@@ -81,18 +81,39 @@ pub fn build(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, h
 /// The full BNTX file for one texture with explicit `BRTI+0x58` channel swizzle
 /// (`0=zero, 1=one, 2=R, 3=G, 4=B, 5=A`).
 pub fn build_with_channels(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, channels: [u8; 4]) -> Vec<u8> {
+    build_ex(name, width, height, rgba, srgb, channels, true, 9)
+}
+
+/// Single-mip UI/layout BNTX (4 KiB alignment, `mips = 1`), matching shipped `Layout/MiniMap_*.bntx.zs`.
+pub fn build_ui_single_mip(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, channels: [u8; 4]) -> Vec<u8> {
+    build_ex(name, width, height, rgba, srgb, channels, false, 12)
+}
+
+fn build_ex(
+    name: &str,
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+    srgb: bool,
+    channels: [u8; 4],
+    mipmapped: bool,
+    align_shift: u8,
+) -> Vec<u8> {
     assert_eq!(rgba.len(), width * height * 4, "{name}: RGBA size");
     let fmt = if srgb { FMT_R8G8B8A8_SRGB } else { FMT_R8G8B8A8_UNORM };
     let mut mips = vec![(rgba.to_vec(), width, height)];
-    loop {
-        let (last, w, h) = mips.last().unwrap();
-        if *w <= 1 && *h <= 1 {
-            break;
+    if mipmapped {
+        loop {
+            let (last, w, h) = mips.last().unwrap();
+            if *w <= 1 && *h <= 1 {
+                break;
+            }
+            let next = downsample(last, *w, *h);
+            mips.push(next);
         }
-        let next = downsample(last, *w, *h);
-        mips.push(next);
     }
     let bh_log2 = block_height_log2(height);
+    let data_align = 1usize << align_shift;
 
     // Mips sit one after another, each 512-byte aligned.
     let mut tiled_mips = vec![];
@@ -108,7 +129,7 @@ pub fn build_with_channels(name: &str, width: usize, height: usize, rgba: &[u8],
 
     // Section 0: header (0x20), Ounc container (0x38), info pointer array (0x08), _STR, _DIC,
     // BRTI (0xA0) with its two 0x100 runtime slots, mip offsets. BRTD then starts so that its
-    // data is 0x200-aligned.
+    // data is `data_align`-aligned.
     let info_arr_off = 0x58;
     let str_off = 0x60;
     let empty_str_off = str_off + 0x14;
@@ -131,10 +152,10 @@ pub fn build_with_channels(name: &str, width: usize, height: usize, rgba: &[u8],
     let view_slot_off = tex_slot_off + 0x100;
     let mips_arr_off = view_slot_off + 0x100;
     let sec0_end = align_up(mips_arr_off + mips.len() * 8, 8);
-    let brtd_data_off = align_up(sec0_end + 0x10, 0x200);
+    let brtd_data_off = align_up(sec0_end + 0x10, data_align);
     let brtd_off = brtd_data_off - 0x10;
     let brtd_size = 0x10 + image_size;
-    let rlt_off = align_up(brtd_off + brtd_size, 0x200);
+    let rlt_off = align_up(brtd_off + brtd_size, data_align);
 
     let mut sec0_ptrs: Vec<usize> = (0..nodes.len()).map(|i| dict_off + 8 + i * 16 + 8).collect();
     sec0_ptrs.extend([0x28, 0x38, info_arr_off]);
@@ -148,7 +169,7 @@ pub fn build_with_channels(name: &str, width: usize, height: usize, rgba: &[u8],
     put(&mut buf, 0, b"BNTX\0\0\0\0");
     put_u32(&mut buf, 0x08, 0x0004_0101);
     put_u16(&mut buf, 0x0C, 0xFEFF);
-    buf[0x0E] = 9; // alignment 1 << 9
+    buf[0x0E] = align_shift; // alignment 1 << align_shift
     buf[0x0F] = 0x40; // 64-bit addresses
     put_u32(&mut buf, 0x10, (name_str_off + 2) as u32);
     put_u16(&mut buf, 0x16, str_off as u16);

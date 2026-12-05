@@ -8,14 +8,17 @@
 mod bfres_writer;
 mod bntx_writer;
 mod brres;
+mod bwav;
 mod convert;
 mod inspect;
 mod kcl;
 mod kmp;
 mod le;
+mod minimap;
 mod phive_writer;
 mod resdic;
 mod sarc;
+mod wbfs;
 mod wii_szs;
 
 use glam::Vec3;
@@ -60,6 +63,10 @@ struct Args {
     strip_race: bool,
     bphsh: Option<PathBuf>,
     kmp_path: Option<PathBuf>,
+    wii_brres: Option<PathBuf>,
+    map_brres: Option<PathBuf>,
+    bgm_normal: Option<PathBuf>,
+    bgm_fast: Option<PathBuf>,
     vanilla_model: Option<String>,
     model_info_from: Option<String>,
 }
@@ -81,6 +88,10 @@ fn parse_args() -> Result<Args> {
         strip_race: false,
         bphsh: None,
         kmp_path: None,
+        wii_brres: None,
+        map_brres: None,
+        bgm_normal: None,
+        bgm_fast: None,
         vanilla_model: None,
         model_info_from: None,
     };
@@ -115,6 +126,10 @@ fn parse_args() -> Result<Args> {
                 a.physics = true;
             }
             "--kmp" => a.kmp_path = Some(v.into()),
+            "--wii-brres" => a.wii_brres = Some(v.into()),
+            "--map-brres" => a.map_brres = Some(v.into()),
+            "--bgm-normal" => a.bgm_normal = Some(v.into()),
+            "--bgm-fast" => a.bgm_fast = Some(v.into()),
             "--vanilla-model" => a.vanilla_model = Some(v),
             "--model-info-from" => a.model_info_from = Some(v),
             _ => return Err(format!("unknown option {flag}").into()),
@@ -210,6 +225,43 @@ fn main() -> Result<()> {
         Some("textures") => return convert::textures(&args[1..]),
         Some("model") => return convert::model(&args[1..]),
         Some("collision") => return convert::collision(&args[1..]),
+        Some("bwav") => {
+            let [src, dst] = &args[1..] else {
+                return Err("usage: prop-actor bwav IN.brstm OUT.bwav".into());
+            };
+            let out = bwav::brstm_to_bwav(&fs::read(src)?)?;
+            if let Some(p) = Path::new(dst).parent() {
+                fs::create_dir_all(p)?;
+            }
+            fs::write(dst, &out)?;
+            println!("wrote {dst}: {} bytes", out.len());
+            return Ok(());
+        }
+        Some("wbfs-extract") => {
+            let [wbfs_path, filter, out_dir] = &args[1..] else {
+                return Err("usage: MKW_WII_COMMON_KEY=<32hex> prop-actor wbfs-extract DISC.wbfs SUBSTR OUT_DIR".into());
+            };
+            let key_hex = env::var("MKW_WII_COMMON_KEY")
+                .map_err(|_| "set MKW_WII_COMMON_KEY (32 hex chars) to decrypt Wii DATA partition")?;
+            let key = wbfs::parse_hex_key(&key_hex)?;
+            let mut disc = wbfs::WbfsDisc::open(Path::new(wbfs_path), &key)?;
+            let files = disc.list_files()?;
+            fs::create_dir_all(out_dir)?;
+            let flt = filter.to_lowercase();
+            let mut count = 0usize;
+            for f in &files {
+                if f.path.to_lowercase().contains(&flt) {
+                    let data = disc.read_file(f)?;
+                    let base = Path::new(&f.path).file_name().unwrap().to_string_lossy();
+                    let dst = Path::new(out_dir).join(base.as_ref());
+                    fs::write(&dst, &data)?;
+                    println!("extracted {} ({} bytes) -> {}", f.path, data.len(), dst.display());
+                    count += 1;
+                }
+            }
+            println!("matched {count} of {} files", files.len());
+            return Ok(());
+        }
         Some("kmp") => return convert::kmp_report(&args[1..]),
         Some("scale") => return convert::scale(&args[1..]),
         Some("inspect") => return inspect::inspect(&args[1..]),
@@ -420,8 +472,125 @@ fn main() -> Result<()> {
     if a.place {
         place(&a, &actor, &template_actor)?;
     }
+    if a.strip_race {
+        patch_general_format(&a, &mod_root, &mut sizes)?;
+    }
+    install_bgm(&a, &mod_root)?;
     write_sizes(&a, &mod_root, &sizes)?;
     println!("{}", a.out.display());
+    Ok(())
+}
+
+fn install_bgm(a: &Args, mod_root: &Path) -> Result<()> {
+    if a.bgm_normal.is_none() && a.bgm_fast.is_none() {
+        return Ok(());
+    }
+    let stage = mkwtrack::banc::course_base(&a.course);
+    let stage = stage.strip_prefix("Race_").unwrap_or(&stage);
+    let stage = stage.split('_').next().unwrap_or(stage);
+    let stream_dir = mod_root.join("Sound/Resource/Stream");
+    fs::create_dir_all(&stream_dir)?;
+
+    let write_track = |src: &Path, names: &[String]| -> Result<()> {
+        let data = if src.extension().is_some_and(|e| e == "bwav") {
+            fs::read(src)?
+        } else {
+            bwav::brstm_to_bwav(&fs::read(src)?)?
+        };
+        for name in names {
+            let rel = format!("Sound/Resource/Stream/{name}");
+            fs::write(mod_root.join(&rel), &data)?;
+            println!("bgm {rel}: {} bytes", data.len());
+        }
+        Ok(())
+    };
+
+    if let Some(normal) = &a.bgm_normal {
+        write_track(
+            normal,
+            &[
+                format!("BGM_Stage_{stage}.bwav"),
+                format!("BGM_Stage_{stage}_Pre.bwav"),
+                format!("BGM_Stage_{stage}_Pre_Short.bwav"),
+                format!("BGM_Stage_{stage}_Bridge.bwav"),
+            ],
+        )?;
+    }
+    if let Some(fast) = &a.bgm_fast {
+        write_track(fast, &[format!("BGM_Stage_{stage}_Fast.bwav")])?;
+    }
+    Ok(())
+}
+
+fn patch_general_format(a: &Args, mod_root: &Path, sizes: &mut BTreeMap<String, (usize, Option<PathBuf>)>) -> Result<()> {
+    let course_base = mkwtrack::banc::course_base(&a.course);
+    let mut cam = None;
+    if let (Some(map_p), Some(kmp_p)) = (&a.map_brres, &a.kmp_path) {
+        let tex_name = format!("MiniMap_{course_base}");
+        let (bntx, built_cam) = minimap::build(map_p, kmp_p, &tex_name, a.at.to_array(), a.rotate[1])?;
+        let rel = format!("Layout/{tex_name}.Nin_Ounce_NVN2.bntx.zs");
+        fs::create_dir_all(mod_root.join("Layout"))?;
+        fs::write(mod_root.join(&rel), compress(&bntx)?)?;
+        let vanilla = a.romfs.join(&rel);
+        sizes.insert(rel.clone(), (bntx.len(), vanilla.is_file().then_some(vanilla)));
+        println!(
+            "minimap {rel}: {}x{}, center=({:.1}, {:.1}), cam_size_x={:.1}",
+            built_cam.tex_w, built_cam.tex_h, built_cam.center_x, built_cam.center_z, built_cam.cam_size_x
+        );
+        cam = Some(built_cam);
+    }
+
+    let gyml_dir = a.romfs.join("System/GymlArchive");
+    let vanilla_path = find_file(&gyml_dir, "general_format.Product_")?;
+    let vanilla_raw = read_file(&vanilla_path)?;
+    let mut files = mkwtrack::sarc::read(&vanilla_raw)?;
+
+    // Lock midday sun and disable rain / dynamic weather on the relocated course.
+    let cg_key = format!("Gyml/CourseGParam/{course_base}.game__CourseGParam.bgyml");
+    if let Some(data) = files.get(&cg_key) {
+        let (mut root, ver) = byml::from_bytes(data)?;
+        root.insert("DefaultRaceTime", Byml::F32(12.0));
+        root.insert("DefaultTimeAttackTime", Byml::F32(12.0));
+        root.insert("ForceUseTime", Byml::Bool(true));
+        root.insert("IsForbidEnvirionmentalEffect", Byml::Bool(true));
+        files.insert(cg_key.clone(), byml::to_bytes(&root, ver, false)?);
+        println!("general_format: patched {cg_key} (midday, no weather)");
+    }
+
+    // Point PreloadCourseGParam at our relocated sky coordinates.
+    let pre_key = format!("Gyml/PreloadCourseGParam/{course_base}.game__PreloadCourseGParam.bgyml");
+    if let Some(data) = files.get(&pre_key) {
+        let (mut root, ver) = byml::from_bytes(data)?;
+        set_vec(&mut root, "Position", a.at.to_array())?;
+        files.insert(pre_key.clone(), byml::to_bytes(&root, ver, false)?);
+    }
+
+    // Update MiniMapCourseGParam camera to match the rasterized Coconut Mall minimap.
+    if let Some(cam) = cam {
+        let mm_key = format!("Gyml/MiniMapCourseGParam/MiniMap_{course_base}.game__MiniMapCourseGParam.bgyml");
+        if let Some(data) = files.get(&mm_key) {
+            let (mut root, ver) = byml::from_bytes(data)?;
+            // MooMooFarm_00's WorldTransformParentFile origin sits at (0, 310, -1235).
+            let stage_origin = if course_base.contains("MooMooFarm") { [0.0f32, 310.0, -1235.0] } else { [0.0; 3] };
+            set_vec(&mut root, "CamPos", [cam.center_x - stage_origin[0], 5000.0, cam.center_z - stage_origin[2]])?;
+            set_vec(&mut root, "CamRot", [-90.0, 0.0, 0.0])?;
+            set_number(&mut root, "CamSizeX", cam.cam_size_x as f64)?;
+            root.insert("PaneRot", Byml::F32(0.0));
+            root.insert("PaneScale", Byml::F32(0.65));
+            let mut tex_sz = BTreeMap::new();
+            tex_sz.insert("X".to_string(), Byml::I32(cam.tex_w));
+            tex_sz.insert("Y".to_string(), Byml::I32(cam.tex_h));
+            root.insert("TexSize", Byml::Map(tex_sz));
+            files.insert(mm_key.clone(), byml::to_bytes(&root, ver, false)?);
+            println!("general_format: patched {mm_key}");
+        }
+    }
+
+    let built = sarc::build(&files, sarc::alignment(&vanilla_raw));
+    let rel = format!("System/GymlArchive/{}", vanilla_path.file_name().unwrap().to_string_lossy());
+    fs::create_dir_all(mod_root.join(&rel).parent().unwrap())?;
+    fs::write(mod_root.join(&rel), compress(&built)?)?;
+    sizes.insert(rel, (built.len(), Some(vanilla_path)));
     Ok(())
 }
 
@@ -570,12 +739,19 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
         sp.remove("SRTHash");
     }
 
-    // 3. Parse KMP once (if supplied) for the enemy loop and item boxes.
-    let mut kmp_loop: Vec<[f32; 3]> = vec![];
+    // 3. Parse KMP once (if supplied) for enemy route, full-width CKPT lap loop, item boxes, fountains and cars.
+    let mut kmp_enpt_loop: Vec<[f32; 3]> = vec![];
+    let mut kmp_ckpt_loop: Vec<[f32; 3]> = vec![];
     let mut item_boxes: Vec<Vec3> = vec![];
+    let mut fountains: Vec<Vec3> = vec![];
+    let mut parking_cars: Vec<(Vec3, f32, Option<Vec<Vec3>>)> = vec![];
+    let mut kmp_origin = [0.0f64; 3];
     if let Some(kp) = &a.kmp_path {
-        let parsed = kmp::parse(&fs::read(kp)?)?;
+        let kmp_bytes = fs::read(kp)?;
+        let parsed = kmp::parse(&kmp_bytes)?;
+        let potis = kmp::parse_poti(&kmp_bytes)?;
         let origin = parsed.start().ok_or("KMP has no KTPT start point")?;
+        kmp_origin = origin;
         let to_world = |p: [f64; 3]| -> [f32; 3] {
             let x = ((p[0] - origin[0]) * convert::SCALE[0]) as f32;
             let y = ((p[1] - origin[1]) * convert::SCALE[1]) as f32;
@@ -585,6 +761,7 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
         };
         let enpt = parsed.rows("ENPT");
         let enph = parsed.rows("ENPH");
+        let all_enpt_world: Vec<[f32; 3]> = enpt.iter().map(|r| to_world(kmp::vec3(r, "pos"))).collect();
         if !enpt.is_empty() && !enph.is_empty() {
             let mut visited = BTreeSet::new();
             let mut group = 0usize;
@@ -592,7 +769,7 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
                 let start = enph[group]["start"][0] as usize;
                 let len = enph[group]["length"][0] as usize;
                 for i in start..(start + len).min(enpt.len()) {
-                    kmp_loop.push(to_world(kmp::vec3(&enpt[i], "pos")));
+                    kmp_enpt_loop.push(all_enpt_world[i]);
                 }
                 let next = enph[group]["next"].iter().map(|&v| v as usize).find(|&n| n < enph.len() && n != 255);
                 match next {
@@ -601,18 +778,65 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
                 }
             }
         }
-        // Standard MKWii item box GOBJ id is 101 (0x0065).
+        // Trace CKPH -> CKPT midpoints for LapPathGraph so both left and right branches stay in bounds.
+        let ckpt = parsed.rows("CKPT");
+        let ckph = parsed.rows("CKPH");
+        if !ckpt.is_empty() && !ckph.is_empty() {
+            let mut visited = BTreeSet::new();
+            let mut group = 0usize;
+            while group < ckph.len() && visited.insert(group) {
+                let start = ckph[group]["start"][0] as usize;
+                let len = ckph[group]["length"][0] as usize;
+                for i in start..(start + len).min(ckpt.len()) {
+                    let l = &ckpt[i]["left"];
+                    let r = &ckpt[i]["right"];
+                    let mx = (l[0] + r[0]) * 0.5;
+                    let mz = (l[1] + r[1]) * 0.5;
+                    let p_xz = to_world([mx, origin[1], mz]);
+                    // Pick elevation from nearest ENPT in XZ so multi-level floors match.
+                    let y = all_enpt_world
+                        .iter()
+                        .min_by(|a_pt, b_pt| {
+                            let da = (a_pt[0] - p_xz[0]).powi(2) + (a_pt[2] - p_xz[2]).powi(2);
+                            let db = (b_pt[0] - p_xz[0]).powi(2) + (b_pt[2] - p_xz[2]).powi(2);
+                            da.total_cmp(&db)
+                        })
+                        .map_or(a.at.y, |p| p[1]);
+                    kmp_ckpt_loop.push([p_xz[0], y, p_xz[2]]);
+                }
+                let next = ckph[group]["next"].iter().map(|&v| v as usize).find(|&n| n < ckph.len() && n != 255);
+                match next {
+                    Some(n) => group = n,
+                    None => break,
+                }
+            }
+        }
+        // Standard MKWii item box GOBJ id is 101 (0x0065); fountains are 0x000b; parking-lot cars are 0x00cc, 0x00e7, 0x00e8.
         for row in parsed.rows("GOBJ") {
-            if row["id"][0] as u16 == 101 {
+            let id = row["id"][0] as u16;
+            if id == 101 {
                 let p = to_world(kmp::vec3(row, "pos"));
                 item_boxes.push(Vec3::new(p[0], p[1] + 0.6, p[2]));
+            } else if id == 0x000B {
+                let p = to_world(kmp::vec3(row, "pos"));
+                fountains.push(Vec3::new(p[0], p[1], p[2]));
+            } else if matches!(id, 0x00CC | 0x00E7 | 0x00E8) {
+                let p = to_world(kmp::vec3(row, "pos"));
+                let r = kmp::vec3(row, "rot");
+                let route_id = row["route"][0] as usize;
+                let route_pts = potis
+                    .get(route_id)
+                    .filter(|pts| pts.len() >= 2)
+                    .map(|pts| pts.iter().map(|&q| Vec3::from(to_world(q))).collect());
+                parking_cars.push((Vec3::new(p[0], p[1], p[2]), (r[1] as f32).to_radians() + yaw, route_pts));
             }
         }
     }
 
-    // 4. Keep only the primary LapPathGraph and primary RoutePathGraph; clean PathAdditionalData.
+    // 4. Keep primary LapPathGraph, primary RoutePathGraph, and up to 3 GuideGraphRails for moving cars.
     let mut kept_lap = false;
     let mut kept_route = false;
+    let mut kept_guide = 0usize;
     let mut kept_rails = vec![];
     let mut dropped_hashes = vec![];
     for r in document.root.array("Rails") {
@@ -624,6 +848,10 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
             }
             "RoutePathGraph" if !kept_route => {
                 kept_route = true;
+                true
+            }
+            "GuideGraphRail" if kept_guide < parking_cars.len() => {
+                kept_guide += 1;
                 true
             }
             _ => false,
@@ -647,12 +875,57 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
         .flat_map(|r| r.array("Points").iter().filter_map(|p| p.u64_of("Hash")))
         .collect();
 
+    let mut car_rail_starts: Vec<u64> = vec![];
+    let mut guide_idx = 0usize;
     for r in &mut kept_rails {
-        let is_lap = r.str_or("Name", "") == "LapPathGraph";
+        let rname = r.str_or("Name", "").to_string();
+        if rname == "GuideGraphRail" {
+            let pts = r.array_mut("Points");
+            let n = pts.len();
+            if let Some((car_pos, _, route_opt)) = parking_cars.get(guide_idx) {
+                let (p0, p1) = match route_opt {
+                    Some(rp) if rp.len() >= 2 => (rp[0], rp[1]),
+                    _ => (*car_pos, *car_pos + Vec3::new(0.0, 0.0, 18.0)),
+                };
+                // Build a narrow oval shuttle loop between p0 and p1 so the car drives back and forth smoothly.
+                let mid = (p0 + p1) * 0.5;
+                let half = (p1 - p0) * 0.5;
+                let dir = half.normalize_or_zero();
+                let side = Vec3::new(dir.z, 0.0, -dir.x) * 2.5;
+                let loop_pts: Vec<Vec3> = (0..n)
+                    .map(|k| {
+                        let ang = std::f32::consts::TAU * (k as f32) / (n as f32);
+                        mid + half * ang.cos() + side * ang.sin()
+                    })
+                    .collect();
+                for (i, pt) in pts.iter_mut().enumerate() {
+                    let cur = loop_pts[i];
+                    let prev = loop_pts[(i + n - 1) % n];
+                    let next = loop_pts[(i + 1) % n];
+                    let tang = (next - prev) * 0.16;
+                    let dir_yaw = (next.x - cur.x).atan2(next.z - cur.z);
+                    pt.insert("Translation", Byml::floats(&cur.to_array()));
+                    pt.insert("Control0", Byml::floats(&(cur - tang).to_array()));
+                    pt.insert("Control1", Byml::floats(&(cur + tang).to_array()));
+                    pt.insert("Rotate", Byml::floats(&[0.0, dir_yaw, 0.0]));
+                }
+                if let Some(h0) = pts.first().and_then(|p| p.u64_of("Hash")) {
+                    car_rail_starts.push(h0);
+                }
+            }
+            guide_idx += 1;
+            continue;
+        }
+        let is_lap = rname == "LapPathGraph";
         let pts = r.array_mut("Points");
         let n = pts.len();
-        let sampled = if !kmp_loop.is_empty() {
-            resample_loop(&kmp_loop, n, a.at)
+        let src_loop = if is_lap && !kmp_ckpt_loop.is_empty() {
+            &kmp_ckpt_loop
+        } else {
+            &kmp_enpt_loop
+        };
+        let sampled = if !src_loop.is_empty() {
+            resample_loop(src_loop, n, a.at)
         } else {
             // Rigid fallback if no KMP was passed.
             pts.iter()
@@ -671,7 +944,8 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
             p.insert("Translation", Byml::floats(&cur));
             p.insert("Rotate", Byml::floats(&[0.0, dir_yaw, 0.0]));
             if is_lap {
-                p.insert("RectSize", Byml::floats(&[120.0, 100.0]));
+                // Wide full-track checkpoint gate covering both split paths and multi-level ramps.
+                p.insert("RectSize", Byml::floats(&[240.0, 160.0]));
                 p.insert("RectOffset", Byml::floats(&[0.0, 0.0]));
             }
             let is_last = i + 1 == n;
@@ -690,7 +964,7 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
     }
     document.root.insert("Rails", Byml::Array(kept_rails));
 
-    // 5. Place Coconut Mall's KMP item boxes.
+    // 5. Place Coconut Mall's KMP item boxes and live fountain water effects.
     let mut placed_boxes = 0usize;
     for pos in item_boxes {
         if let Some(h) = document.add_actor(catalog, "CmnObj_ItemBox000_A_00", pos, 0.0) {
@@ -700,17 +974,132 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
             }
         }
     }
+    let mut placed_fountains = 0usize;
+    for pos in fountains {
+        if let Some(h) = document.add_actor(catalog, "EffectObj_PeachBeachFountain_00", pos, 0.0) {
+            if let Some(slot) = document.actors_mut().iter_mut().find(|x| x.u64_of("Hash") == Some(h)) {
+                slot.insert("Translate", Byml::floats(&pos.to_array()));
+                placed_fountains += 1;
+            }
+        }
+    }
 
-    // 6. Reset course AABB around the sky course so it no longer wraps Moo Moo Meadows.
+    // 6. Place Mario Kart World dash panels (`CmnObj_DashBoard000_C_00`) at every Wii `ef_dushBoard` pad.
+    let mut placed_dash = 0usize;
+    if let Some(br_path) = &a.wii_brres {
+        let br = brres::load(&fs::read(br_path)?)?;
+        let to_world = |p: [f64; 3]| -> Vec3 {
+            let x = ((p[0] - kmp_origin[0]) * convert::SCALE[0]) as f32;
+            let y = ((p[1] - kmp_origin[1]) * convert::SCALE[1]) as f32;
+            let z = ((p[2] - kmp_origin[2]) * convert::SCALE[2]) as f32;
+            let (rx, rz) = rot_y(x, z);
+            Vec3::new(a.at.x + rx, a.at.y + y, a.at.z + rz)
+        };
+        let mut pad_tris: Vec<(Vec3, Vec3)> = vec![];
+        for m in &br.models {
+            for d in &m.draws {
+                if m.materials[d.mat_id as usize].name != "ef_dushBoard" {
+                    continue;
+                }
+                let obj = &m.objects[d.obj_id as usize];
+                for tri in obj.indices.chunks_exact(3) {
+                    let p0 = to_world(obj.positions[tri[0] as usize]);
+                    let p1 = to_world(obj.positions[tri[1] as usize]);
+                    let p2 = to_world(obj.positions[tri[2] as usize]);
+                    let c = (p0 + p1 + p2) / 3.0;
+                    let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+                    pad_tris.push((c, if n.y < 0.0 { -n } else { n }));
+                }
+            }
+        }
+        // Cluster triangles within 8 m into distinct boost pads.
+        let mut clusters: Vec<(Vec3, Vec3, usize)> = vec![];
+        for (c, n) in pad_tris {
+            if let Some(cl) = clusters.iter_mut().find(|(cc, _, cnt)| (*cc / *cnt as f32).distance(c) < 8.0) {
+                cl.0 += c;
+                cl.1 += n;
+                cl.2 += 1;
+            } else {
+                clusters.push((c, n, 1));
+            }
+        }
+        for (sum_c, sum_n, cnt) in clusters {
+            let center = sum_c / cnt as f32;
+            let up = sum_n.normalize_or_zero();
+            // Align forward yaw with the nearest ENPT driving direction.
+            let mut pad_yaw = target_yaw;
+            if kmp_enpt_loop.len() >= 2 {
+                let best = kmp_enpt_loop
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, p), (_, q)| {
+                        Vec3::from(**p).distance_squared(center).total_cmp(&Vec3::from(**q).distance_squared(center))
+                    })
+                    .map_or(0, |(i, _)| i);
+                let p0 = Vec3::from(kmp_enpt_loop[best]);
+                let p1 = Vec3::from(kmp_enpt_loop[(best + 1) % kmp_enpt_loop.len()]);
+                let dir = p1 - p0;
+                pad_yaw = dir.x.atan2(dir.z);
+            }
+            // Pitch along the pad's slope normal so sloped ramps sit flush.
+            let fwd = Vec3::new(pad_yaw.sin(), 0.0, pad_yaw.cos());
+            let pitch = (fwd.dot(up)).asin().clamp(-0.6, 0.6);
+            if let Some(h) = document.add_actor(catalog, "CmnObj_DashBoard000_C_00", center, pad_yaw) {
+                if let Some(slot) = document.actors_mut().iter_mut().find(|x| x.u64_of("Hash") == Some(h)) {
+                    slot.insert("Translate", Byml::floats(&[center.x, center.y + 0.03, center.z]));
+                    slot.insert("Rotate", Byml::floats(&[pitch, pad_yaw, 0.0]));
+                    slot.insert("Scale", Byml::floats(&[1.4, 1.0, 1.4]));
+                    placed_dash += 1;
+                }
+            }
+        }
+    }
+
+    // 7. Place Coconut Mall's moving parking-lot cars linked to their reshaped GuideGraphRails.
+    let car_models = [
+        "CmnObj_MobcarStationWagon000_MoveN_00",
+        "CmnObj_MobcarSedan000_MoveN_00",
+        "CmnObj_MobcarVan000_MoveN_00",
+    ];
+    let mut placed_cars = 0usize;
+    for (idx, (pos, car_yaw, _)) in parking_cars.into_iter().enumerate() {
+        let name = car_models[idx % car_models.len()];
+        if let Some(h) = document.add_actor(catalog, name, pos, car_yaw) {
+            if let Some(slot) = document.actors_mut().iter_mut().find(|x| x.u64_of("Hash") == Some(h)) {
+                slot.insert("Translate", Byml::floats(&pos.to_array()));
+                slot.insert("Rotate", Byml::floats(&[0.0, car_yaw, 0.0]));
+                slot.remove("Bakeable");
+                let mut dyn_map = BTreeMap::new();
+                dyn_map.insert("FollowType".to_string(), Byml::I32(1));
+                slot.insert("Dynamic", Byml::Map(dyn_map));
+                if let Some(&rail_node) = car_rail_starts.get(idx) {
+                    let mut link = BTreeMap::new();
+                    link.insert("Dst".to_string(), Byml::U64(rail_node));
+                    link.insert(
+                        "Gyaml".to_string(),
+                        Byml::Str("Work/Gyml/LinkDefGParam/BasicSignal.gear__LinkDefGParam.gyml".into()),
+                    );
+                    link.insert("Name".to_string(), Byml::Str("BasicSignal".into()));
+                    link.insert("Src".to_string(), Byml::U64(h));
+                    slot.insert("Links", Byml::Array(vec![Byml::Map(link)]));
+                }
+                placed_cars += 1;
+            }
+        }
+    }
+
+    // 8. Reset course AABB around the sky course so it no longer wraps Moo Moo Meadows.
     if let Some(aabb) = document.root.get_mut("AABB") {
         aabb.insert("Min", Byml::floats(&[a.at.x - 600.0, a.at.y - 100.0, a.at.z - 1300.0]));
         aabb.insert("Max", Byml::floats(&[a.at.x + 800.0, a.at.y + 300.0, a.at.z + 300.0]));
     }
 
     println!(
-        "strip-race: removed {stripped} donor actors, relocated {} StartPositions, placed {placed_boxes} KMP item boxes, {} KMP loop pts",
+        "strip-race: removed {stripped} donor actors, relocated {} StartPositions, placed {placed_boxes} item boxes, {placed_fountains} fountains, {placed_dash} DashBoards, {placed_cars} moving cars ({} rails), {} ENPT / {} CKPT pts",
         document.actors().iter().filter(|x| x.str_or("Name", "") == "StartPosition").count(),
-        kmp_loop.len(),
+        car_rail_starts.len(),
+        kmp_enpt_loop.len(),
+        kmp_ckpt_loop.len(),
     );
     Ok(())
 }

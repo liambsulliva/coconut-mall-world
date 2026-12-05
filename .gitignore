@@ -18,6 +18,8 @@ romfs/
 *.brres
 *.kmp
 *.kcl
+*.bwav
+*.brstm
 *.wbfs
 *.nup
 *.keys

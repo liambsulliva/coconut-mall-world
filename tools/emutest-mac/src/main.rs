@@ -101,8 +101,11 @@ impl Debug {
     }
 
     fn press(&mut self, buttons: &[&str]) -> Result<()> {
-        self.call("input", json!({"buttons": buttons, "frames": 5}))?;
-        Ok(())
+        match self.call("input", json!({"buttons": buttons, "frames": 5})) {
+            Ok(_) => Ok(()),
+            Err(e) if e.to_string().contains("frames were presented within") => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -125,6 +128,14 @@ fn next_press(text: &str, cup: &str, idle: Duration) -> Option<&'static [&'stati
     let has = |s| text.contains(s);
     if has("to start") {
         Some(&["L", "R"])
+    } else if (has("mariokart") || has("mario kart")) && has("world") && !has("single player") {
+        // World map boot loading screen also displays the Mario Kart World logo; only probe
+        // L+R sparingly so boot loading is not stalled by input timeouts.
+        if idle > Duration::from_secs(15) {
+            Some(&["L", "R"])
+        } else {
+            None
+        }
     } else if has("start grand prix?") || (has("single player") && has("free roam")) {
         Some(&["A"])
     } else if has("grand prix") && has("time trials") {
@@ -168,7 +179,7 @@ fn run_ocr(helper: &Path, frame: &Path) -> Result<Option<String>> {
     }
 }
 
-fn run(out: &Path, course: &str, module: Option<&Path>) -> Result<()> {
+fn run(out: &Path, course: &str, module: Option<&Path>, drive_secs: u64) -> Result<()> {
     let cup = cup_for(course).ok_or("No menu route for this course; pick the first race of a cup")?;
     let user = PathBuf::from(env::var("HOME")?);
     let template = user.join(".local/share/lichii");
@@ -282,6 +293,27 @@ fn run(out: &Path, course: &str, module: Option<&Path>) -> Result<()> {
                 return Err("LayeredFS log disagrees with selected mod".into());
             }
             eprintln!("Race HUD at {} seconds", start.elapsed().as_secs());
+            if drive_secs > 0 {
+                // Hold accelerate in short 60-frame bursts (below eden-cli's 10s input timeout)
+                // and capture screenshots across the course to validate gameplay.
+                let drive_start = Instant::now();
+                let mut d_idx = 0usize;
+                while drive_start.elapsed() < Duration::from_secs(drive_secs) {
+                    if let Some(status) = guest.0.try_wait()? {
+                        return Err(format!("eden-cli exited during drive with {status}").into());
+                    }
+                    let _ = debug.call("input", json!({"buttons": ["A"], "frames": 60}));
+                    if let Ok(shot) = debug.call("screenshot", json!({"save": true, "timeout_s": 5})) {
+                        if let Some(p) = shot["path"].as_str() {
+                            let dst = out.join(format!("drive-{d_idx:03}.png"));
+                            let _ = fs::rename(p, &dst);
+                            let _ = fs::copy(&dst, &frame);
+                            d_idx += 1;
+                        }
+                    }
+                }
+                eprintln!("Captured {d_idx} drive screenshots over {drive_secs}s");
+            }
             return Ok(());
         }
         if !course_seen && hud_frames == 0 {
@@ -307,11 +339,13 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let mut course = "Moo Moo Meadows".to_string();
     let mut module = None;
+    let mut drive_secs = 0u64;
     while let Some(flag) = args.next() {
         let value = args.next().ok_or("Missing option value")?;
         match flag.as_str() {
             "--course" => course = value,
             "--mod" => module = Some(PathBuf::from(value)),
+            "--drive-secs" => drive_secs = value.parse()?,
             _ => return Err(format!("Unknown option {flag}").into()),
         }
     }
@@ -321,7 +355,7 @@ fn main() -> Result<()> {
     let out = root.join(format!("run-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&out)?;
     eprintln!("{}", out.display());
-    let mut result = run(&out, &course, module.as_deref());
+    let mut result = run(&out, &course, module.as_deref(), drive_secs);
     let mut frames = fs::read_dir(&out)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|ext| ext == "png"))
@@ -337,6 +371,19 @@ fn main() -> Result<()> {
         if result.is_ok() && !sheet.is_ok_and(|s| s.success()) {
             result = Err("Could not write the contact sheet".into());
         }
+    }
+    let drive_frames: Vec<_> = frames
+        .iter()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("drive-")))
+        .cloned()
+        .collect();
+    if !drive_frames.is_empty() {
+        let _ = Command::new("magick")
+            .args(["montage", "-quiet"])
+            .args(&drive_frames)
+            .args(["-thumbnail", "480x270", "-tile", "3x", "-geometry", "+4+4"])
+            .arg(out.join("drive-contact.png"))
+            .status();
     }
     fs::write(
         out.join("report.json"),

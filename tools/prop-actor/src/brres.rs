@@ -254,10 +254,11 @@ fn vec_array(d: &[u8], off: usize, comps_if_0: usize, comps_if_1: usize) -> Resu
 pub struct Draw {
     pub mat_id: u16,
     pub obj_id: u16,
+    pub xlu: bool,
 }
 
 /// DrawOpa / DrawXlu bytecode: one (material, object, node) per draw.
-fn draw_list(d: &[u8], mut p: usize) -> Result<Vec<Draw>> {
+fn draw_list(d: &[u8], mut p: usize, xlu: bool) -> Result<Vec<Draw>> {
     let r = Be(d);
     let mut draws = vec![];
     while p < d.len() {
@@ -266,7 +267,7 @@ fn draw_list(d: &[u8], mut p: usize) -> Result<Vec<Draw>> {
             0x02 | 0x05 | 0x06 => p += 5,
             0x03 => p += 4 + r.u8(p + 3)? as usize * 6,
             0x04 => {
-                draws.push(Draw { mat_id: r.u16(p + 1)?, obj_id: r.u16(p + 3)? });
+                draws.push(Draw { mat_id: r.u16(p + 1)?, obj_id: r.u16(p + 3)?, xlu });
                 p += 8;
             }
             _ => break,
@@ -308,6 +309,8 @@ pub struct Object {
     pub positions: Vec<[f64; 3]>,
     pub normals: Vec<[f64; 3]>,
     pub uvs: Vec<[f64; 2]>,
+    pub uv1: Vec<[f64; 2]>,
+    pub has_uv1: bool,
     pub indices: Vec<u32>,
 }
 
@@ -329,7 +332,8 @@ fn object(d: &[u8], off: usize, verts: &[Vec<Vec<f64>>], norms: &[Vec<Vec<f64>>]
     let name = cstr(d, rel(off, r.i32(off + 0x38)?));
     let pos_arr = array_at(verts, r.i16(off + 0x48)?, "position")?;
     let nrm_arr = array_at(norms, r.i16(off + 0x4A)?, "normal")?;
-    let uv0_arr = array_at(uvs_in, r.i16(off + 0x50)?, "UV")?;
+    let uv0_arr = array_at(uvs_in, r.i16(off + 0x50)?, "UV0")?;
+    let uv1_arr = array_at(uvs_in, r.i16(off + 0x52)?, "UV1")?;
 
     let has_pnmtx = cp_lo & 1 != 0;
     let tex_mtx_count = (1..9).filter(|b| (cp_lo >> b) & 1 != 0).count();
@@ -351,8 +355,17 @@ fn object(d: &[u8], off: usize, verts: &[Vec<Vec<f64>>], norms: &[Vec<Vec<f64>>]
         }
     };
 
-    let mut o = Object { name: name.clone(), positions: vec![], normals: vec![], uvs: vec![], indices: vec![] };
-    let mut vert_map: HashMap<(Option<u16>, Option<u16>, Option<u16>), u32> = HashMap::new();
+    let has_uv1 = uv1_arr.is_some() && uv_modes[1] != 0;
+    let mut o = Object {
+        name: name.clone(),
+        positions: vec![],
+        normals: vec![],
+        uvs: vec![],
+        uv1: vec![],
+        has_uv1,
+        indices: vec![],
+    };
+    let mut vert_map: HashMap<(Option<u16>, Option<u16>, Option<u16>, Option<u16>), u32> = HashMap::new();
     let mut p = rel(off + 0x24, prim_rel) as usize;
     let end = p + prim_cmd;
     while p < end {
@@ -374,14 +387,16 @@ fn object(d: &[u8], off: usize, verts: &[Vec<Vec<f64>>], norms: &[Vec<Vec<f64>>]
             let ni = read_idx(&mut p, modes[1])?;
             read_idx(&mut p, modes[2])?;
             read_idx(&mut p, modes[3])?;
-            let mut u0 = None;
+            let (mut u0, mut u1) = (None, None);
             for (k, &m) in uv_modes.iter().enumerate() {
                 let v = read_idx(&mut p, m)?;
                 if k == 0 {
                     u0 = v;
+                } else if k == 1 {
+                    u1 = v;
                 }
             }
-            let key = (pi, ni, u0);
+            let key = (pi, ni, u0, u1);
             if let Some(&idx) = vert_map.get(&key) {
                 verts.push(idx);
                 continue;
@@ -403,6 +418,13 @@ fn object(d: &[u8], off: usize, verts: &[Vec<Vec<f64>>], norms: &[Vec<Vec<f64>>]
                 _ => [0.0, 1.0, 0.0],
             });
             o.uvs.push(match (uv0_arr, u0) {
+                (Some(a), Some(i)) => {
+                    let v = entry(a, i as usize)?;
+                    [v[0], v.get(1).copied().unwrap_or(0.0)]
+                }
+                _ => [0.0; 2],
+            });
+            o.uv1.push(match (uv1_arr, u1) {
                 (Some(a), Some(i)) => {
                     let v = entry(a, i as usize)?;
                     [v[0], v.get(1).copied().unwrap_or(0.0)]
@@ -448,24 +470,30 @@ fn object(d: &[u8], off: usize, verts: &[Vec<Vec<f64>>], norms: &[Vec<Vec<f64>>]
         }
     }
 
-    // Smooth normals from the faces when the Wii object has none.
+    // Most Wii course meshes omit vertex normals and rely on baked vertex colors. Compute
+    // area-weighted geometric normals from the triangulated faces so Switch 2 lighting shades
+    // walls, ceilings and ramps properly instead of pointing every normal straight up.
     if nrm_arr.is_none() && !o.indices.is_empty() {
-        let mut acc = vec![[0.0f64; 3]; o.positions.len()];
-        for t in o.indices.chunks_exact(3) {
-            let [a, b, c] = [t[0], t[1], t[2]].map(|i| o.positions[i as usize]);
-            let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
-            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-            for &k in t {
-                for j in 0..3 {
-                    acc[k as usize][j] += n[j];
+        let mut accum = vec![[0.0f64; 3]; o.positions.len()];
+        for tri in o.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let (p0, p1, p2) = (o.positions[i0], o.positions[i1], o.positions[i2]);
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let fnrm = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            for idx in [i0, i1, i2] {
+                for a in 0..3 {
+                    accum[idx][a] += fnrm[a];
                 }
             }
         }
-        for (i, [x, y, z]) in acc.into_iter().enumerate() {
-            let mag = (x * x + y * y + z * z).sqrt();
-            if mag > 1e-8 {
-                o.normals[i] = [x / mag, y / mag, z / mag];
-            }
+        for (dst, n) in o.normals.iter_mut().zip(accum) {
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            *dst = if len > 1e-9 { [n[0] / len, n[1] / len, n[2] / len] } else { [0.0, 1.0, 0.0] };
         }
     }
     Ok(o)
@@ -528,9 +556,9 @@ pub fn load(d: &[u8]) -> Result<Brres> {
         let objects = sec(10)?.into_iter().map(|(_, o)| object(d, o, &verts, &norms, &uvs)).collect::<Result<_>>()?;
         let defs: BTreeMap<_, _> = sec(0)?.into_iter().collect();
         let mut draws = vec![];
-        for list in ["DrawOpa", "DrawXlu"] {
+        for (list, xlu) in [("DrawOpa", false), ("DrawXlu", true)] {
             if let Some(&o) = defs.get(list) {
-                draws.extend(draw_list(d, o)?);
+                draws.extend(draw_list(d, o, xlu)?);
             }
         }
         out.models.push(Model { name, materials, objects, draws });
@@ -594,7 +622,7 @@ mod tests {
     #[test]
     fn reads_draw_lists() {
         let d = [0x00, 0x04, 0, 2, 0, 5, 0, 1, 0, 0x02, 0, 0, 0, 0, 0x01, 0x04];
-        assert_eq!(draw_list(&d, 0).unwrap(), [Draw { mat_id: 2, obj_id: 5 }]);
+        assert_eq!(draw_list(&d, 0, false).unwrap(), [Draw { mat_id: 2, obj_id: 5, xlu: false }]);
     }
 
     #[test]

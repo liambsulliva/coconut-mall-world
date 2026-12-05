@@ -301,8 +301,18 @@ pub fn inspect_brres(path: &Path) -> Result<()> {
                 }
             }
             println!("  parsed MDL0 {:?}: objs={} verts={} tris={} min={lo:?} max={hi:?}", m.name, m.objects.len(), nv, nt);
-            for mat in &m.materials {
-                println!("    mat {:?}: cutout={} texs={:?}", mat.name, mat.cutout, mat.textures);
+            for (k, dr) in m.draws.iter().enumerate() {
+                let mat = &m.materials[dr.mat_id as usize];
+                let obj = &m.objects[dr.obj_id as usize];
+                println!(
+                    "    draw[{k:2}] {} obj={:?} tris={} mat={:?} cutout={} texs={:?}",
+                    if dr.xlu { "XLU" } else { "OPA" },
+                    obj.name,
+                    obj.indices.len() / 3,
+                    mat.name,
+                    mat.cutout,
+                    mat.textures,
+                );
             }
         }
     }
@@ -573,8 +583,292 @@ pub fn inspect_sarc(path: &Path, filter: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn inspect_mall_details(wii_dir: &Path, romfs: &Path) -> Result<()> {
+    let kmp = crate::kmp::parse(&fs::read(wii_dir.join("course.kmp"))?)?;
+    let origin = kmp.start().unwrap_or([0.0; 3]);
+    let s = crate::convert::SCALE;
+    let to_local = |p: [f64; 3]| [(p[0] - origin[0]) * s[0], (p[1] - origin[1]) * s[1], (p[2] - origin[2]) * s[2]];
+
+    println!("=== KMP GOBJs (escalators, cars, fountains, specials) ===");
+    for (i, r) in kmp.rows("GOBJ").iter().enumerate() {
+        let id = r["id"][0] as u16;
+        if matches!(id, 0x0003 | 0x000a | 0x000b | 0x006f | 0x00cc | 0x00e7 | 0x00e8 | 0x0160 | 0x0185 | 0x025e | 0x0260) {
+            let p = to_local(crate::kmp::vec3(r, "pos"));
+            let rot = crate::kmp::vec3(r, "rot");
+            let sc = crate::kmp::vec3(r, "scale");
+            let route = r["route"][0] as i32;
+            let sets: Vec<u16> = r["settings"].iter().map(|&v| v as u16).collect();
+            println!(
+                "  GOBJ[{i:3}] id={id:#06x} local=[{:.1},{:.1},{:.1}] rot=[{:.0},{:.0},{:.0}] sc=[{:.2},{:.2},{:.2}] route={route} sets={sets:?}",
+                p[0], p[1], p[2], rot[0], rot[1], rot[2], sc[0], sc[1], sc[2]
+            );
+        }
+    }
+
+    println!("=== KMP POTI routes 0..3 ===");
+    let potis = crate::kmp::parse_poti(&fs::read(wii_dir.join("course.kmp"))?)?;
+    for (ri, pts) in potis.iter().take(4).enumerate() {
+        let lp: Vec<[f64; 3]> = pts.iter().map(|&p| to_local(p)).collect();
+        println!("  POTI[{ri}] ({} pts): {lp:.1?}", lp.len());
+    }
+
+    println!("=== water_m Z clusters ===");
+    let br = crate::brres::load(&fs::read(wii_dir.join("course_model.brres"))?)?;
+    for m in &br.models {
+        for (di, dr) in m.draws.iter().enumerate() {
+            let mat = &m.materials[dr.mat_id as usize];
+            let obj = &m.objects[dr.obj_id as usize];
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in &obj.positions {
+                let q = to_local(*p);
+                for a in 0..3 {
+                    lo[a] = lo[a].min(q[a]);
+                    hi[a] = hi[a].max(q[a]);
+                }
+            }
+            println!(
+                "  draw[{di:2}] {} mat={:?} cutout={} texs={:?} tris={} y=[{:.1},{:.1}] z=[{:.1},{:.1}] has_uv1={}",
+                if dr.xlu { "XLU" } else { "OPA" },
+                mat.name,
+                mat.cutout,
+                mat.textures,
+                obj.indices.len() / 3,
+                lo[1], hi[1], lo[2], hi[2],
+                obj.has_uv1,
+            );
+            if obj.has_uv1 {
+                let rng = |arr: &[[f64; 2]]| {
+                    let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                    for p in arr {
+                        x0 = x0.min(p[0]); x1 = x1.max(p[0]);
+                        y0 = y0.min(p[1]); y1 = y1.max(p[1]);
+                    }
+                    (x0, x1, y0, y1)
+                };
+                let (u0a, u0b, v0a, v0b) = rng(&obj.uvs);
+                let (u1a, u1b, v1a, v1b) = rng(&obj.uv1);
+                println!("    uv0=[{u0a:.2}..{u0b:.2}, {v0a:.2}..{v0b:.2}]  uv1=[{u1a:.2}..{u1b:.2}, {v1a:.2}..{v1b:.2}]");
+            }
+            if mat.name == "water_m" {
+                let (mut a_n, mut a_y0, mut a_y1) = (0usize, f64::INFINITY, f64::NEG_INFINITY);
+                let (mut b_n, mut b_y0, mut b_y1) = (0usize, f64::INFINITY, f64::NEG_INFINITY);
+                for p in &obj.positions {
+                    let q = to_local(*p);
+                    if q[2] < -570.0 {
+                        a_n += 1; a_y0 = a_y0.min(q[1]); a_y1 = a_y1.max(q[1]);
+                    } else {
+                        b_n += 1; b_y0 = b_y0.min(q[1]); b_y1 = b_y1.max(q[1]);
+                    }
+                }
+                println!("    water_m z<-570 (fountain1): verts={a_n} y=[{a_y0:.1},{a_y1:.1}]; z>=-570 (fountain2): verts={b_n} y=[{b_y0:.1},{b_y1:.1}]");
+            }
+        }
+    }
+
+    println!("=== escalator.kcl bbox & flags ===");
+    let esc_tris = crate::kcl::parse(&fs::read(wii_dir.join("escalator.kcl"))?)?;
+    let mut elo = [f64::INFINITY; 3];
+    let mut ehi = [f64::NEG_INFINITY; 3];
+    let mut eflags: BTreeMap<u16, usize> = BTreeMap::new();
+    for t in &esc_tris {
+        *eflags.entry(t.flag & 0x1F).or_default() += 1;
+        for v in &t.v {
+            for a in 0..3 {
+                elo[a] = elo[a].min(v[a] * s[a]);
+                ehi[a] = ehi[a].max(v[a] * s[a]);
+            }
+        }
+    }
+    println!("  escalator.kcl: {} tris, scaled min={elo:.1?}, max={ehi:.1?}, flags={eflags:?}", esc_tris.len());
+
+    println!("=== Moving Mobcar + linked Rails in Race_WestCity_A_00 / Race_Central_A_00 / Race_ToadFactory_A_00 ===");
+    for fname in ["Race_WestCity_A_00[Game03].bcett.byml.zs", "Race_Central_A_00[Game03].bcett.byml.zs", "Race_ToadFactory_A_00[Game03].bcett.byml.zs"] {
+        let p = romfs.join("Banc").join(fname);
+        if !p.exists() { continue; }
+        let (doc, _) = mkwtrack::byml::from_bytes(&read_file(&p)?)?;
+        let mut shown = 0;
+        for a in doc.array("Actors") {
+            let n = a.str_or("Name", "");
+            if n.contains("Mobcar") && a.get("Links").is_some() {
+                println!("  {fname} {n}: {}", serde_json::to_string(&mkwtrack::typedjson::to_json(a))?);
+                if let Some(mkwtrack::byml::Byml::Array(links)) = a.get("Links") {
+                    for l in links {
+                        if let Some(dst) = l.u64_of("Dst") {
+                            for r in doc.array("Rails") {
+                                if r.u64_of("Hash") == Some(dst) || r.array("Points").iter().any(|pt| pt.u64_of("Hash") == Some(dst)) {
+                                    println!("    linked Rail name={:?} hash={:?} closed={:?} gyaml={:?} pts={}", r.str_or("Name", ""), r.u64_of("Hash"), r.get("IsClosed"), r.get("Gyaml"), r.array("Points").len());
+                                    if let Some(pt0) = r.array("Points").first() {
+                                        println!("    pt[0]: {}", serde_json::to_string(&mkwtrack::typedjson::to_json(pt0))?);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                shown += 1;
+                if shown >= 2 { break; }
+            }
+        }
+        println!("  {fname} Rail names:");
+        let mut rnames: BTreeMap<String, usize> = BTreeMap::new();
+        for r in doc.array("Rails") {
+            *rnames.entry(format!("{} (gyml={})", r.str_or("Name", ""), r.str_or("Gyaml", ""))).or_default() += 1;
+        }
+        for (k, v) in rnames {
+            if k.contains("Mob") || k.contains("Car") || k.contains("Move") || k.contains("Traffic") || k.contains("Rail") {
+                println!("    {v:3} x {k}");
+            }
+        }
+    }
+
+    println!("=== RSDB Actor search (Fountain/Conveyor/Belt/Escalator/WaterJet/DashBoard) ===");
+    let (rsdb, _) = mkwtrack::byml::from_bytes(&read_file(&romfs.join("RSDB/Actor.Product.180.rstbl.byml.zs"))?)?;
+    for row in rsdb.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let id = row.str_or("__RowId", "");
+        if ["Fountain", "Conveyor", "Belt", "Escalator", "DashBoard", "Geyser", "Jet", "Splash"].iter().any(|k| id.contains(k)) {
+            println!("  RSDB: {id}");
+        }
+    }
+
+    println!("=== course.kcl wall/road X near GOBJ[62] (z=-260..-295, y=4..16) ===");
+    let ckcl = crate::kcl::parse(&fs::read(wii_dir.join("course.kcl"))?)?;
+    let mut xs_left = vec![];
+    let mut xs_right = vec![];
+    for t in &ckcl {
+        let mut c = [0.0; 3];
+        for v in &t.v {
+            let l = to_local(*v);
+            for a in 0..3 { c[a] += l[a] / 3.0; }
+        }
+        if (-295.0..-260.0).contains(&c[2]) && (4.0..18.0).contains(&c[1]) && c[0].abs() < 40.0 {
+            if c[0] < 0.0 { xs_left.push((c[0], t.flag & 0x1F)); } else { xs_right.push((c[0], t.flag & 0x1F)); }
+        }
+    }
+    xs_left.sort_by(|a, b| a.0.total_cmp(&b.0));
+    xs_right.sort_by(|a, b| a.0.total_cmp(&b.0));
+    println!("  left tris ({}): min={:.1?} max={:.1?}", xs_left.len(), xs_left.first(), xs_left.last());
+    println!("  right tris ({}): min={:.1?} max={:.1?}", xs_right.len(), xs_right.first(), xs_right.last());
+    Ok(())
+}
+
+pub fn inspect_extra(romfs: &Path) -> Result<()> {
+    // 1. Verify BWAV CRC32 exact range on vanilla BGM_Stage_MooMooFarm.bwav.
+    let bp = romfs.join("Sound/Resource/Stream/BGM_Stage_MooMooFarm.bwav");
+    if bp.exists() {
+        let d = fs::read(&bp)?;
+        let want = u32_at(&d, 8);
+        let mut zeroed = d.clone();
+        zeroed[8..12].fill(0);
+        let samples = u32_at(&d, 0x18) as usize;
+        let ch_bytes = (samples / 14) * 8 + if samples % 14 > 0 { 1 + (samples % 14).div_ceil(2) } else { 0 };
+        let ch0_off = u32_at(&d, 0x40) as usize;
+        let ch1_off = u32_at(&d, 0x8C) as usize;
+        let mut concat = Vec::with_capacity(ch_bytes * 2);
+        concat.extend_from_slice(&d[ch0_off..ch0_off + ch_bytes]);
+        concat.extend_from_slice(&d[ch1_off..(ch1_off + ch_bytes).min(d.len())]);
+        println!(
+            "BWAV CRC want={want:#010x} (ch_bytes={ch_bytes:#x} ch1_end={:#x} len={:#x}):\n  ch0+ch1_nopad={:#010x}\n  ch0_only={:#010x}\n  hdr_0x10..0xC0={:#010x}\n  hdr_0x10..0xA8={:#010x}\n  all_zeroed={:#010x}",
+            ch1_off + ch_bytes,
+            d.len(),
+            crate::bwav::crc32(&concat),
+            crate::bwav::crc32(&d[ch0_off..ch0_off + ch_bytes]),
+            crate::bwav::crc32(&d[0x10..0xC0]),
+            crate::bwav::crc32(&d[0x10..0xA8]),
+            crate::bwav::crc32(&zeroed),
+        );
+    }
+    // 2. Inspect rail-following actors in Race_MooMooFarm, Race_ToadFactory, Race_WestCity, Race_PeachBeach.
+    for fname in [
+        "Race_MooMooFarm_A_00[Game03].bcett.byml.zs",
+        "Race_ToadFactory_A_00[Game03].bcett.byml.zs",
+        "Race_WestCity_A_00[Game03].bcett.byml.zs",
+        "Race_PeachBeach_A_00[Game03].bcett.byml.zs",
+    ] {
+        let p = romfs.join("Banc").join(fname);
+        if !p.exists() { continue; }
+        let (doc, _) = mkwtrack::byml::from_bytes(&read_file(&p)?)?;
+        let mut printed = 0;
+        for a in doc.array("Actors") {
+            let n = a.str_or("Name", "");
+            let interesting = n.contains("Mobcar") || n.contains("Forklift") || n.contains("Cow") || n.contains("Fountain") || n.contains("Geyser");
+            if interesting && (a.get("Links").is_some() || a.get("Dynamic").is_some() || n.contains("Fountain") || n.contains("Geyser") || n.contains("Forklift")) {
+                println!("{fname} ACTOR {n}: {}", serde_json::to_string(&mkwtrack::typedjson::to_json(a))?);
+                if let Some(mkwtrack::byml::Byml::Array(links)) = a.get("Links") {
+                    for l in links {
+                        if let Some(dst) = l.u64_of("Dst") {
+                            for r in doc.array("Rails") {
+                                if r.u64_of("Hash") == Some(dst) || r.array("Points").iter().any(|pt| pt.u64_of("Hash") == Some(dst)) {
+                                    println!("  -> RAIL name={:?} gyaml={:?} closed={:?} dyn={:?} pts={}", r.str_or("Name", ""), r.get("Gyaml"), r.get("IsClosed"), r.get("Dynamic"), r.array("Points").len());
+                                    if let Some(pt) = r.array("Points").first() {
+                                        println!("     pt0: {}", serde_json::to_string(&mkwtrack::typedjson::to_json(pt))?);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                printed += 1;
+                if printed >= 6 { break; }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn inspect_pixels(path: &Path) -> Result<()> {
+    let raw = read_file(path)?;
+    let list = mkwtrack::bntx::parse(&raw)?;
+    let tex = mkwtrack::bntx::decode(&raw, &list[0], 2048)?;
+    let (mut sr, mut sg, mut sb, mut sa) = (0u64, 0u64, 0u64, 0u64);
+    let mut mn = [255u8; 4];
+    let mut mx = [0u8; 4];
+    let mut non_zero_a = 0usize;
+    let n = (tex.rgba.len() / 4).max(1);
+    for px in tex.rgba.chunks_exact(4) {
+        sr += px[0] as u64;
+        sg += px[1] as u64;
+        sb += px[2] as u64;
+        sa += px[3] as u64;
+        if px[3] > 0 { non_zero_a += 1; }
+        for i in 0..4 {
+            mn[i] = mn[i].min(px[i]);
+            mx[i] = mx[i].max(px[i]);
+        }
+    }
+    println!(
+        "{}: {}x{} mean=[{},{},{},{}] min={mn:?} max={mx:?} non_zero_a={non_zero_a}/{n}",
+        path.file_name().unwrap().to_string_lossy(),
+        tex.width,
+        tex.height,
+        sr / n as u64,
+        sg / n as u64,
+        sb / n as u64,
+        sa / n as u64,
+    );
+    Ok(())
+}
+
 /// `inspect <romfs_base> <romfs_update> <wii_dir>` (or one file, or `<file.sarc.zs> <filter>`).
 pub fn inspect(args: &[String]) -> Result<()> {
+    if let [cmd, rest @ ..] = args {
+        if cmd == "pixels" {
+            for p in rest {
+                inspect_pixels(Path::new(p))?;
+            }
+            return Ok(());
+        }
+    }
+    if let [cmd, romfs] = args {
+        if cmd == "extra" {
+            return inspect_extra(Path::new(romfs));
+        }
+    }
+    if let [cmd, wii_dir, romfs] = args {
+        if cmd == "mall" {
+            return inspect_mall_details(Path::new(wii_dir), Path::new(romfs));
+        }
+    }
     if let [sarc_path, filter] = args {
         if sarc_path.contains(".sarc") {
             return inspect_sarc(Path::new(sarc_path), filter);

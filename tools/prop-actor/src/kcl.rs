@@ -20,15 +20,18 @@ pub enum Surface {
     Road,
     OffRoad,
     Wall,
+    Boost,
 }
 
 /// Map a Mario Kart Wii KCL flag to a solid Switch 2 surface class, or `None` for non-solid
 /// triggers and item-only barriers.
 pub fn classify(flag: u16) -> Option<Surface> {
     match flag & 0x1F {
-        // Road, slippery road, boost pad/ramp, jump pad, item road, solid fall, moving water,
+        // Boost pads and boost ramps trigger Mario Kart World's dash surface flag.
+        6 | 7 => Some(Surface::Boost),
+        // Road, slippery road, jump pad, item road, solid fall, moving water,
         // half-pipe ramp, moving/sticky/road2/rotating road.
-        0 | 1 | 6 | 7 | 8 | 9 | 10 | 11 | 19 | 21 | 22 | 23 | 29 => Some(Surface::Road),
+        0 | 1 | 8 | 9 | 10 | 11 | 19 | 21 | 22 | 23 | 29 => Some(Surface::Road),
         // Weak, normal, heavy and slippery off-road.
         2 | 3 | 4 | 5 => Some(Surface::OffRoad),
         // Walls, invisible walls, player-only walls, weak/half-pipe/special walls.
