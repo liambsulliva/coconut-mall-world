@@ -269,6 +269,20 @@ impl Donor {
         (1..=n).map(|i| str_at(&self.d, u64_at(&self.d, off + 8 + 16 * i + 8) as usize)).collect()
     }
 
+    /// The material's texture names, in sampler order.
+    pub fn textures(&self, name: &str) -> Vec<String> {
+        let m = self.materials[name];
+        let arr = u64_at(&self.d, m + 0x20) as usize;
+        (0..self.d[m + 0xA3] as usize).map(|k| str_at(&self.d, u64_at(&self.d, arr + 8 * k) as usize)).collect()
+    }
+
+    /// The first vertex buffer's attribute names.
+    pub fn vertex_attrs(&self) -> Vec<String> {
+        let fvtx = u64_at(&self.d, u64_at(&self.d, 0x28) as usize + 0x20) as usize;
+        let arr = u64_at(&self.d, fvtx + 8) as usize;
+        (0..self.d[fvtx + 0x4C] as usize).map(|i| str_at(&self.d, u64_at(&self.d, arr + 16 * i) as usize)).collect()
+    }
+
     fn block_end(&self, t: usize) -> usize {
         let i = self.targets.partition_point(|&x| x <= t);
         let mut end = self.targets.get(i).copied().unwrap_or(self.sec0_end);

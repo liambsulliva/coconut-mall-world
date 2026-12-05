@@ -849,6 +849,30 @@ pub fn inspect_pixels(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `inspect donors ROMFS OPAQUE CUTOUT`: shipped models with a material for each comma-separated
+/// sampler list, since every material of a converted model must come from one donor model.
+fn inspect_donors(romfs: &Path, opaque: &str, cutout: &str) -> Result<()> {
+    let want = |s: &str| s.split(',').map(str::to_string).collect::<Vec<_>>();
+    let (opaque, cutout) = (want(opaque), want(cutout));
+    let mut paths: Vec<PathBuf> = fs::read_dir(romfs.join("Model"))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("CmnObj_") && n.ends_with("_A.bfres.zs")))
+        .collect();
+    paths.sort();
+    for p in paths {
+        // A few shipped models (no materials, animation-only) don't parse as donors; skip them.
+        let Ok(Some(line)) = std::panic::catch_unwind(|| {
+            let donor = crate::bfres_writer::Donor::load(&p).ok()?;
+            let pick = |want: &[String]| donor.materials.keys().find(|m| donor.samplers(m) == want).cloned();
+            let (o, c) = (pick(&opaque)?, pick(&cutout)?);
+            let name = p.file_name()?.to_string_lossy().into_owned();
+            Some(format!("{} | {o} {:?} | {c} {:?} | attrs {:?}", name.split('.').next()?, donor.textures(&o), donor.textures(&c), donor.vertex_attrs()))
+        }) else { continue };
+        println!("{line}");
+    }
+    Ok(())
+}
+
 /// `inspect <romfs_base> <romfs_update> <wii_dir>` (or one file, or `<file.sarc.zs> <filter>`).
 pub fn inspect(args: &[String]) -> Result<()> {
     if let [cmd, rest @ ..] = args {
@@ -862,6 +886,11 @@ pub fn inspect(args: &[String]) -> Result<()> {
     if let [cmd, romfs] = args {
         if cmd == "extra" {
             return inspect_extra(Path::new(romfs));
+        }
+    }
+    if let [cmd, romfs, opaque, cutout] = args {
+        if cmd == "donors" {
+            return inspect_donors(Path::new(romfs), opaque, cutout);
         }
     }
     if let [cmd, wii_dir, romfs] = args {

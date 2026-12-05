@@ -112,6 +112,13 @@ pub fn textures(args: &[String]) -> Result<()> {
         total_raw += raw.len();
     }
 
+    // Unoccluded ambient occlusion for donors that take a per-model `_occ0` map instead of bake
+    // lighting; shipped `_Occ` maps replicate red across all channels like masks.
+    let white_occ = switch_tex_name("White", "Occ");
+    let raw_occ = bntx_writer::build_with_channels(&white_occ, 16, 16, &[255u8; 16 * 16 * 4], false, [2, 2, 2, 2]);
+    write_maybe_zs(&tex_dir.join(format!("{white_occ}.bntx.zs")), &raw_occ)?;
+    total_raw += raw_occ.len();
+
     fs::write(tex_dir.join("manifest.json"), serde_json::to_string_pretty(&manifest)?)?;
     println!("Wrote {} BNTX textures + PBR Nrm/Mix ({total_raw} raw bytes) to {}", manifest.len(), tex_dir.display());
     Ok(())
@@ -129,16 +136,18 @@ const MODEL_USAGE: &str = "usage: prop-actor model COURSE.brres OUT.bfres.zs FIL
 /// model's shader assignment. The Wii texture goes in the albedo sampler (`_a0`). Opaque
 /// materials copy `--material` and alpha-tested ones copy `--cutout-material`, which also takes
 /// the texture's alpha as a mask (`_msk0`) from `textures`. The default donor,
-/// CmnObj_BridgeRailroadWL000, has both: Mt_WoodFloor_00 and Mt_CmnTex_Stage_Coaster_NetWire_00.
+/// CmnObj_SignBoardWarioStadium000, has both and lights them without bake textures: its
+/// materials take an ambient occlusion map (`_occ0`, white here) where bake-lit donors sample
+/// `CmnTex_Replace_*` lightmaps that a new actor doesn't have.
 pub fn model(args: &[String]) -> Result<()> {
     let home = PathBuf::from(env::var("HOME")?);
     let mut kmp_path = None;
     let mut skybox_path = None;
     let mut escalator_path = None;
     let mut romfs = home.join("Games/MKW Dump/updates/917504/romfs");
-    let mut donor_model = "CmnObj_BridgeRailroadWL000".to_string();
-    let mut material = "Mt_WoodFloor_00".to_string();
-    let mut cutout = "Mt_CmnTex_Stage_Coaster_NetWire_00".to_string();
+    let mut donor_model = "CmnObj_SignBoardWarioStadium000".to_string();
+    let mut material = "Mt_CmnTex_Stage_WarioStadium_A_WallContainerParts".to_string();
+    let mut cutout = "Mt_CmnTex_Stage_WarioStadium_A_LargeSignboard".to_string();
     let mut pos = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -403,6 +412,12 @@ pub fn model(args: &[String]) -> Result<()> {
                     indices: obj.indices.clone(),
                 });
             }
+        }
+    }
+    let white_occ = switch_tex_name("White", "Occ");
+    for p in &mut parts {
+        if donor.samplers(&p.donor_material).iter().any(|s| s == "_occ0") {
+            p.textures.entry("_occ0".to_string()).or_insert_with(|| white_occ.clone());
         }
     }
     let raw = bfres_writer::build(file_name, model_name, &parts, &donor)?;
