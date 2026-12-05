@@ -1,6 +1,6 @@
 # Porting a Mario Kart Wii course to Mario Kart World
 
-This guide shows how to bring a Mario Kart Wii course into Mario Kart World 1.8.0 on Switch 2. Coconut Mall is the worked example, and the same steps apply to any Wii course. Each step has been checked in the Lichii emulator with [the race harness](../tools/emutest-mac/README.md), and the guide grows as the port does. Read [Game files](../README.md#game-files) first for the dumps the tools need.
+This guide shows how to bring a Mario Kart Wii course into Mario Kart World 1.8.0 on Switch 2. Coconut Mall is the worked example, and the same steps apply to any Wii course. Each step has been checked by playing the course in the Lichii emulator, and the guide grows as the port does. Read [Game files](../README.md#game-files) first for the dumps the tools need.
 
 ## How a course is put together
 
