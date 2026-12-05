@@ -55,6 +55,10 @@ cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- model COURSE.
 cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- collision COURSE.kcl OUT.bphsh.zs [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] [--kmp COURSE.kmp]
 ```
 
+## Known limitations
+
+The escalators don't carry karts. On the Wii, Coconut Mall's escalator belts are moving ground that pushes karts along them, and Mario Kart World has no moving-ground object to port that to. The port draws the belts standing still and gives their collision the boost tag (Phive tag `3`), so karts still climb and descend them at speed. This comes from what Mario Kart World's objects support, and a converter change can't fix it.
+
 ## Testing
 
 See [tools/emutest-mac/README.md](tools/emutest-mac/README.md) for booting a mod and running race checks in Lichii.
