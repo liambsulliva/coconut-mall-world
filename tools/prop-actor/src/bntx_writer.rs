@@ -4,8 +4,36 @@
 use crate::le::{align_up, put, put_u16, put_u32, put_u64, rlt};
 use crate::resdic;
 
-pub const FMT_R8G8B8A8_UNORM: u32 = 0x0B01;
+#[cfg(test)]
 pub const FMT_R8G8B8A8_SRGB: u32 = 0x0B06;
+
+/// Pixel storage: uncompressed, or 8-byte 4x4 blocks (BC1 colour, BC4 single channel), which
+/// cut memory eightfold for large upscaled textures.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Format {
+    Rgba8,
+    Bc1,
+    Bc4,
+}
+
+impl Format {
+    fn code(self, srgb: bool) -> u32 {
+        let kind = match self {
+            Format::Rgba8 => 0x0B,
+            Format::Bc1 => 0x1A,
+            Format::Bc4 => 0x1D,
+        };
+        kind << 8 | if srgb && self != Format::Bc4 { 0x06 } else { 0x01 }
+    }
+
+    /// The surface as tiling sees it: (bytes, bytes per row, rows).
+    fn encode(self, rgba: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
+        match self {
+            Format::Rgba8 => (rgba.to_vec(), w * 4, h),
+            Format::Bc1 | Format::Bc4 => (crate::bc::compress(rgba, w, h, self == Format::Bc4), w.div_ceil(4) * 8, h.div_ceil(4)),
+        }
+    }
+}
 
 /// Byte offset of (x, y) inside a 64x8-byte Orin GOB.
 pub fn gob_offset(x: usize, y: usize) -> usize {
@@ -73,6 +101,7 @@ fn downsample(rgba: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
 }
 
 /// The full BNTX file for one texture.
+#[cfg(test)]
 pub fn build(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, has_alpha: bool) -> Vec<u8> {
     let channels = if has_alpha { [2, 3, 4, 5] } else { [2, 3, 4, 1] };
     build_with_channels(name, width, height, rgba, srgb, channels)
@@ -81,12 +110,17 @@ pub fn build(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, h
 /// The full BNTX file for one texture with explicit `BRTI+0x58` channel swizzle
 /// (`0=zero, 1=one, 2=R, 3=G, 4=B, 5=A`).
 pub fn build_with_channels(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, channels: [u8; 4]) -> Vec<u8> {
-    build_ex(name, width, height, rgba, srgb, channels, true, 9)
+    build_ex(name, width, height, rgba, srgb, channels, true, 9, Format::Rgba8)
+}
+
+/// A mipmapped BNTX stored as `format`.
+pub fn build_format(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, channels: [u8; 4], format: Format) -> Vec<u8> {
+    build_ex(name, width, height, rgba, srgb, channels, true, 9, format)
 }
 
 /// Single-mip UI/layout BNTX (4 KiB alignment, `mips = 1`), matching shipped `Layout/MiniMap_*.bntx.zs`.
 pub fn build_ui_single_mip(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, channels: [u8; 4]) -> Vec<u8> {
-    build_ex(name, width, height, rgba, srgb, channels, false, 12)
+    build_ex(name, width, height, rgba, srgb, channels, false, 12, Format::Rgba8)
 }
 
 fn build_ex(
@@ -98,9 +132,10 @@ fn build_ex(
     channels: [u8; 4],
     mipmapped: bool,
     align_shift: u8,
+    format: Format,
 ) -> Vec<u8> {
     assert_eq!(rgba.len(), width * height * 4, "{name}: RGBA size");
-    let fmt = if srgb { FMT_R8G8B8A8_SRGB } else { FMT_R8G8B8A8_UNORM };
+    let fmt = format.code(srgb);
     let mut mips = vec![(rgba.to_vec(), width, height)];
     if mipmapped {
         loop {
@@ -112,7 +147,7 @@ fn build_ex(
             mips.push(next);
         }
     }
-    let bh_log2 = block_height_log2(height);
+    let bh_log2 = block_height_log2(if format == Format::Rgba8 { height } else { height.div_ceil(4) });
     let data_align = 1usize << align_shift;
 
     // Mips sit one after another, each 512-byte aligned.
@@ -120,7 +155,8 @@ fn build_ex(
     let mut mip_rel = vec![];
     let mut cur = 0;
     for (m, w, h) in &mips {
-        let t = tile(m, w * 4, *h, mip_block_height(bh_log2, *h));
+        let (data, row_bytes, rows) = format.encode(m, *w, *h);
+        let t = tile(&data, row_bytes, rows, mip_block_height(bh_log2, rows));
         mip_rel.push(cur);
         cur = align_up(cur + t.len(), 512);
         tiled_mips.push(t);
@@ -284,6 +320,22 @@ mod tests {
         assert_eq!(tex[0].name, "T");
         let img = mkwtrack::bntx::decode(&raw, &tex[0], 4096).expect("decode");
         assert_eq!(img.rgba, rgba);
+    }
+
+    #[test]
+    fn block_compressed_decode_close() {
+        let (w, h) = (96, 40);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 2) as u8, (i / w * 5) as u8, 90, 255]).collect();
+        for (format, code) in [(Format::Bc1, 0x1A06), (Format::Bc4, 0x1D01)] {
+            let raw = build_format("T", w, h, &rgba, true, [2, 3, 4, 1], format);
+            let tex = mkwtrack::bntx::parse(&raw).expect("parse");
+            assert_eq!(tex[0].format, code);
+            let img = mkwtrack::bntx::decode(&raw, &tex[0], 4096).expect("decode");
+            let channels = if format == Format::Bc4 { 1 } else { 3 };
+            let err: f64 = img.rgba.chunks(4).zip(rgba.chunks(4)).map(|(a, b)| (0..channels).map(|c| (a[c] as f64 - b[c] as f64).powi(2)).sum::<f64>()).sum::<f64>()
+                / (w * h * channels) as f64;
+            assert!(err.sqrt() < 6.0, "{code:#x} rms {}", err.sqrt());
+        }
     }
 
     #[test]

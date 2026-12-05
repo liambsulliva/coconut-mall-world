@@ -883,6 +883,11 @@ pub fn inspect(args: &[String]) -> Result<()> {
             return Ok(());
         }
     }
+    if let [cmd, file, name] = args {
+        if cmd == "bars" {
+            return crate::bars::inspect(&fs::read(file)?, name);
+        }
+    }
     if let [cmd, romfs] = args {
         if cmd == "extra" {
             return inspect_extra(Path::new(romfs));

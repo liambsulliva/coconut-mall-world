@@ -2,7 +2,7 @@
 
 use crate::bfres_writer::{self, Donor, Part};
 use crate::phive_writer::{self, CollisionTri};
-use crate::{bntx_writer, brres, kcl, kmp};
+use crate::{bntx_writer, brres, kcl, kmp, upscale};
 use mkwtrack::byml::{self, Byml};
 use mkwtrack::io::{compress, read_file};
 use serde_json::json;
@@ -31,38 +31,40 @@ fn write_maybe_zs(path: &Path, raw: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn write_bntx(path: &Path, name: &str, t: &brres::Texture, rgba: &[u8], srgb: bool, has_alpha: bool) -> Result<usize> {
-    let raw = bntx_writer::build(name, t.width as usize, t.height as usize, rgba, srgb, has_alpha);
-    write_maybe_zs(path, &raw)?;
-    Ok(raw.len())
-}
-
-fn write_mask_bntx(path: &Path, name: &str, t: &brres::Texture, rgba: &[u8]) -> Result<usize> {
-    // Shipped cutout masks (`*_Msk.bntx.zs`) replicate R across R/G/B/A (`[2, 2, 2, 2]`).
-    let raw = bntx_writer::build_with_channels(name, t.width as usize, t.height as usize, rgba, false, [2, 2, 2, 2]);
-    write_maybe_zs(path, &raw)?;
-    Ok(raw.len())
-}
-
-/// `textures OUT_MOD_DIR BRRES...`: every TEX0 to `Tex/Stage_CoconutMall_<name>_Alb.bntx.zs`,
-/// plus a `_Msk` texture holding the alpha of each texture that has any, for cutout materials,
-/// and `Tex/manifest.json` mapping Wii names to Switch ones.
+/// `textures OUT_MOD_DIR BRRES... [--upscale REALESRGAN_BIN] [--upscale-model NAME] [--max-size N]`:
+/// every TEX0 to `Tex/Stage_CoconutMall_<name>_Alb.bntx.zs`, plus a `_Msk` texture holding the
+/// alpha of each texture that has any, for cutout materials, and `Tex/manifest.json` mapping
+/// Wii names to Switch ones. `--upscale` runs the textures through Real-ESRGAN at 4x (each side
+/// capped at `--max-size`, 2048 by default) and stores them block-compressed (BC1 colour, BC4
+/// masks) to keep memory near what the uncompressed Wii-size textures took.
 pub fn textures(args: &[String]) -> Result<()> {
-    let [out, brres_paths @ ..] = args else { return Err("usage: prop-actor textures OUT_MOD_DIR BRRES...".into()) };
+    const USAGE: &str = "usage: prop-actor textures OUT_MOD_DIR BRRES... [--upscale REALESRGAN_BIN] [--upscale-model NAME] [--max-size N]";
+    let mut paths = vec![];
+    let (mut tool, mut model, mut max_size) = (None, "realesrgan-x4plus".to_string(), 2048usize);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--upscale" => tool = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
+            "--upscale-model" => model = it.next().ok_or(USAGE)?.clone(),
+            "--max-size" => max_size = it.next().ok_or(USAGE)?.parse()?,
+            _ => paths.push(a.clone()),
+        }
+    }
+    let [out, brres_paths @ ..] = paths.as_slice() else { return Err(USAGE.into()) };
     if brres_paths.is_empty() {
-        return Err("usage: prop-actor textures OUT_MOD_DIR BRRES...".into());
+        return Err(USAGE.into());
     }
     let tex_dir = Path::new(out).join("Tex");
     fs::create_dir_all(&tex_dir)?;
     let mut manifest = BTreeMap::new();
     let mut total_raw = 0;
+    let (mut found, mut imgs) = (vec![], vec![]);
     for bp in brres_paths {
         let source = Path::new(bp).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         for (wii_name, tex) in brres::load_textures(&fs::read(bp)?).map_err(|e| format!("{bp}: {e}"))? {
-            if manifest.contains_key(&wii_name) {
+            if found.iter().any(|(n, _)| n == &wii_name) {
                 continue;
             }
-            let sw = switch_tex_name(&wii_name, "Alb");
             // Lift Wii's muted palette toward Mario Kart World's saturated daylight look
             // (1.16x saturation and 0.90x exposure headroom to prevent midday blowout).
             let mut lifted = tex.rgba.clone();
@@ -73,24 +75,47 @@ pub fn textures(args: &[String]) -> Result<()> {
                 px[1] = (luma + (g - luma) * 1.16).clamp(0.0, 255.0) as u8;
                 px[2] = (luma + (b - luma) * 1.16).clamp(0.0, 255.0) as u8;
             }
-            let raw = write_bntx(&tex_dir.join(format!("{sw}.bntx.zs")), &sw, &tex, &lifted, true, tex.has_alpha)?;
-            total_raw += raw;
-            if tex.has_alpha {
-                let mask: Vec<u8> = tex.rgba.chunks_exact(4).flat_map(|p| [p[3]; 4]).collect();
-                let mask_name = switch_tex_name(&wii_name, "Msk");
-                total_raw += write_mask_bntx(&tex_dir.join(format!("{mask_name}.bntx.zs")), &mask_name, &tex, &mask)?;
-            }
-            let entry = json!({
+            imgs.push(upscale::Image { rgba: lifted, width: tex.width as usize, height: tex.height as usize });
+            found.push((wii_name, (source.clone(), tex.has_alpha)));
+        }
+    }
+    let format = if tool.is_some() { bntx_writer::Format::Bc1 } else { bntx_writer::Format::Rgba8 };
+    let mask_format = if tool.is_some() { bntx_writer::Format::Bc4 } else { bntx_writer::Format::Rgba8 };
+    let images = match &tool {
+        Some(tool) => {
+            let up = upscale::upscale(tool, &model, &tex_dir.join("upscale"), &imgs, max_size)?;
+            fs::remove_dir_all(tex_dir.join("upscale"))?;
+            up
+        }
+        None => imgs,
+    };
+    for ((wii_name, (source, has_alpha)), img) in found.iter().zip(&images) {
+        let sw = switch_tex_name(wii_name, "Alb");
+        // BC1 keeps no useful alpha; cutout comes from the `_Msk` texture either way.
+        let channels = if *has_alpha && format == bntx_writer::Format::Rgba8 { [2, 3, 4, 5] } else { [2, 3, 4, 1] };
+        let raw = bntx_writer::build_format(&sw, img.width, img.height, &img.rgba, true, channels, format);
+        write_maybe_zs(&tex_dir.join(format!("{sw}.bntx.zs")), &raw)?;
+        total_raw += raw.len();
+        if *has_alpha {
+            // Shipped cutout masks (`*_Msk.bntx.zs`) replicate R across R/G/B/A (`[2, 2, 2, 2]`).
+            let mask: Vec<u8> = img.rgba.chunks_exact(4).flat_map(|p| [p[3]; 4]).collect();
+            let mask_name = switch_tex_name(wii_name, "Msk");
+            let raw = bntx_writer::build_format(&mask_name, img.width, img.height, &mask, false, [2, 2, 2, 2], mask_format);
+            write_maybe_zs(&tex_dir.join(format!("{mask_name}.bntx.zs")), &raw)?;
+            total_raw += raw.len();
+        }
+        manifest.insert(
+            wii_name.clone(),
+            json!({
                 "file": format!("Tex/{sw}.bntx.zs"),
-                "has_alpha": tex.has_alpha,
-                "height": tex.height,
-                "raw_bytes": raw,
+                "has_alpha": has_alpha,
+                "height": img.height,
+                "raw_bytes": raw.len(),
                 "source": source,
                 "switch_name": sw,
-                "width": tex.width,
-            });
-            manifest.insert(wii_name, entry);
-        }
+                "width": img.width,
+            }),
+        );
     }
     // Neutral flat normal map (`[128, 128, 0, 255]`, `ch=[2,3,0,1]`) and surface-tailored PBR Mix
     // maps matching Mario Kart World's DriveRefreshUber channel layout (`R=roughness`, `G=metallic`).

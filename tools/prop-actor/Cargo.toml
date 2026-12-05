@@ -8,3 +8,4 @@ publish = false
 mkwtrack = { path = "../../vendor/TrackStudioWorld/core" }
 glam = "0.34.2"
 serde_json = "1"
+png = "0.17"

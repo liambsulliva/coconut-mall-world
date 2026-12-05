@@ -1,10 +1,9 @@
-//! Lossless Mario Kart Wii `.brstm` (DSP-ADPCM) to Switch 2 `.bwav` converter.
+//! Mario Kart Wii `.brstm` (DSP-ADPCM) to Switch 2 `.bwav` converter.
 //!
-//! Both formats store Nintendo 4-bit DSP-ADPCM frames with 16 `i16` coefficients and identical
-//! loop predictors, so conversion de-interleaves the BRSTM blocks into contiguous channel buffers
-//! and writes a little-endian `BWAV` v1 header with CRC32.
+//! Shipped BGM streams are 48 kHz and the game plays them at that rate whatever the header says,
+//! so Wii 32 kHz streams are decoded, resampled and re-encoded as DSP-ADPCM.
 
-use crate::le::{align_up, put_u16, put_u32};
+use crate::le::{align_up, put_u16, put_u32, u16_at, u32_at};
 use std::error::Error;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -21,18 +20,47 @@ fn be_u32(d: &[u8], o: usize) -> Result<u32> {
     Ok(u32::from_be_bytes(d.get(o..o + 4).ok_or("BRSTM truncated")?.try_into().unwrap()))
 }
 
-#[derive(Clone, Debug)]
-struct AdpcmChannel {
-    coefs: [i16; 16],
-    loop_ps: u16,
-    loop_yn1: i16,
-    loop_yn2: i16,
-    data: Vec<u8>,
+/// Decoded PCM channels with their rate and loop start.
+pub struct Stream {
+    pub rate: u32,
+    pub loop_start: Option<usize>,
+    pub channels: Vec<Vec<i16>>,
 }
 
-/// Convert a Nintendo Wii `.brstm` DSP-ADPCM stream into a Switch 2 stereo `.bwav` stream.
-/// When a Wii BRSTM has 4+ channels (multi-track mix), channels 0 and 1 (main stereo mix) are used.
-pub fn brstm_to_bwav(brstm: &[u8]) -> Result<Vec<u8>> {
+impl Stream {
+    pub fn samples(&self) -> usize {
+        self.channels.first().map_or(0, Vec::len)
+    }
+
+    pub fn loudness(&self) -> f64 {
+        let chs: Vec<Vec<f32>> = self.channels.iter().map(|c| c.iter().map(|&v| v as f32).collect()).collect();
+        crate::dsp::loudness(&chs)
+    }
+
+    pub fn gained(&self, gain_db: f64) -> Stream {
+        let g = 10f64.powf(gain_db / 20.0);
+        let channels = self.channels.iter().map(|c| c.iter().map(|&v| (v as f64 * g).round().clamp(-32768.0, 32767.0) as i16).collect()).collect();
+        Stream { rate: self.rate, loop_start: self.loop_start, channels }
+    }
+
+    /// Resample to `rate`, keeping the loop seamless.
+    pub fn convert(&self, rate: u32) -> Stream {
+        let ratio = rate as f64 / self.rate as f64;
+        let channels = self
+            .channels
+            .iter()
+            .map(|c| {
+                let x: Vec<f32> = c.iter().map(|&v| v as f32).collect();
+                crate::dsp::resample(&x, self.rate, rate, self.loop_start).iter().map(|&v| v.round().clamp(-32768.0, 32767.0) as i16).collect()
+            })
+            .collect();
+        Stream { rate, loop_start: self.loop_start.map(|l| (l as f64 * ratio).round() as usize), channels }
+    }
+}
+
+/// Decode a Nintendo Wii `.brstm` DSP-ADPCM stream. Of a 4+ channel (multi-track) stream, only
+/// channels 0 and 1, the main stereo mix, are kept.
+pub fn read_brstm(brstm: &[u8]) -> Result<Stream> {
     if brstm.get(..4) != Some(b"RSTM") {
         return Err("not a BRSTM file".into());
     }
@@ -53,9 +81,9 @@ pub fn brstm_to_bwav(brstm: &[u8]) -> Result<Vec<u8>> {
     if total_ch == 0 {
         return Err("BRSTM has 0 channels".into());
     }
-    let sample_rate = be_u16(brstm, info_off + 4)? as u32;
-    let loop_start = be_u32(brstm, info_off + 8)?;
-    let num_samples = be_u32(brstm, info_off + 12)?;
+    let rate = be_u16(brstm, info_off + 4)? as u32;
+    let loop_start = be_u32(brstm, info_off + 8)? as usize;
+    let num_samples = be_u32(brstm, info_off + 12)? as usize;
     let data_abs = be_u32(brstm, info_off + 16)? as usize;
     let num_blocks = be_u32(brstm, info_off + 20)? as usize;
     let block_size = be_u32(brstm, info_off + 24)? as usize;
@@ -71,42 +99,57 @@ pub fn brstm_to_bwav(brstm: &[u8]) -> Result<Vec<u8>> {
         for (i, slot) in coefs.iter_mut().enumerate() {
             *slot = be_i16(brstm, adpcm_entry + 2 * i)?;
         }
-        let loop_ps = be_u16(brstm, adpcm_entry + 0x28)?;
-        let loop_yn1 = be_i16(brstm, adpcm_entry + 0x2A)?;
-        let loop_yn2 = be_i16(brstm, adpcm_entry + 0x2C)?;
-        channels.push(AdpcmChannel {
-            coefs,
-            loop_ps,
-            loop_yn1,
-            loop_yn2,
-            data: Vec::with_capacity(num_blocks * block_size),
-        });
-    }
-
-    // De-interleave BRSTM blocks into contiguous per-channel DSP-ADPCM buffers.
-    let mut cur = data_abs;
-    for b in 0..num_blocks {
-        let is_last = b + 1 == num_blocks;
-        let (copy_sz, stride) = if is_last {
-            (last_block_size, last_block_stride)
-        } else {
-            (block_size, block_size)
-        };
-        for (c, ch) in channels.iter_mut().enumerate() {
+        // De-interleave this channel's share of every block.
+        let mut data = Vec::with_capacity(num_blocks * block_size);
+        let mut cur = data_abs;
+        for b in 0..num_blocks {
+            let (copy_sz, stride) = if b + 1 == num_blocks { (last_block_size, last_block_stride) } else { (block_size, block_size) };
             let off = cur + c * stride;
-            let slice = brstm
-                .get(off..off + copy_sz)
-                .ok_or_else(|| format!("BRSTM data block {b} ch {c} runs past EOF"))?;
-            ch.data.extend_from_slice(slice);
+            data.extend_from_slice(brstm.get(off..off + copy_sz).ok_or_else(|| format!("BRSTM data block {b} ch {c} runs past EOF"))?);
+            cur += total_ch * stride;
         }
-        cur += total_ch * stride;
+        channels.push(crate::dsp::decode(&data, &coefs, num_samples));
     }
+    Ok(Stream { rate, loop_start: loop_flag.then_some(loop_start), channels })
+}
 
-    // Lay out BWAV: 0x10 header + 0x4C per channel, padded to 0x40 for sample data.
-    let data_start = align_up(0x10 + out_ch * 0x4C, 0x40);
-    let mut offsets = Vec::with_capacity(out_ch);
+/// Decode a DSP-ADPCM `.bwav`.
+pub fn read_bwav(d: &[u8]) -> Result<Stream> {
+    if d.get(..4) != Some(b"BWAV") {
+        return Err("not a BWAV file".into());
+    }
+    let n = u16_at(d, 0x0E) as usize;
+    let mut channels = vec![];
+    let (mut rate, mut loop_start) = (0, None);
+    for c in 0..n {
+        let h = 0x10 + c * 0x4C;
+        if u16_at(d, h) != 1 {
+            return Err("BWAV codec is not DSP-ADPCM".into());
+        }
+        rate = u32_at(d, h + 0x04);
+        let samples = u32_at(d, h + 0x08) as usize;
+        let mut coefs = [0i16; 16];
+        for (i, slot) in coefs.iter_mut().enumerate() {
+            *slot = u16_at(d, h + 0x10 + 2 * i) as i16;
+        }
+        let off = u32_at(d, h + 0x34) as usize;
+        if u32_at(d, h + 0x38) != 0 {
+            loop_start = Some(u32_at(d, h + 0x40) as usize);
+        }
+        channels.push(crate::dsp::decode(&d[off..], &coefs, samples));
+    }
+    Ok(Stream { rate, loop_start, channels })
+}
+
+/// Encode a stream as a Switch 2 `BWAV` v1 file: 0x10 header, 0x4C per channel, then each
+/// channel's DSP-ADPCM frames contiguous and 0x40-aligned, with a CRC32 of the frames.
+pub fn build(s: &Stream) -> Vec<u8> {
+    let samples = s.samples();
+    let enc: Vec<crate::dsp::Encoded> = s.channels.iter().map(|c| crate::dsp::encode(c, s.loop_start.unwrap_or(0))).collect();
+    let data_start = align_up(0x10 + enc.len() * 0x4C, 0x40);
+    let mut offsets = Vec::with_capacity(enc.len());
     let mut pos = data_start;
-    for ch in &channels {
+    for ch in &enc {
         offsets.push(pos);
         pos = align_up(pos + ch.data.len(), 0x40);
     }
@@ -114,38 +157,81 @@ pub fn brstm_to_bwav(brstm: &[u8]) -> Result<Vec<u8>> {
     out[..4].copy_from_slice(b"BWAV");
     put_u16(&mut out, 0x04, 0xFEFF);
     put_u16(&mut out, 0x06, 0x0001);
-    put_u16(&mut out, 0x0C, 0);
-    put_u16(&mut out, 0x0E, out_ch as u16);
-
-    for (c, (ch, &off)) in channels.iter().zip(&offsets).enumerate() {
+    put_u16(&mut out, 0x0E, enc.len() as u16);
+    for (c, (ch, &off)) in enc.iter().zip(&offsets).enumerate() {
         let h = 0x10 + c * 0x4C;
-        put_u16(&mut out, h + 0x00, 1); // DSP-ADPCM
+        put_u16(&mut out, h, 1); // DSP-ADPCM
         put_u16(&mut out, h + 0x02, c as u16); // channel pan (0=L, 1=R)
-        put_u32(&mut out, h + 0x04, sample_rate);
-        put_u32(&mut out, h + 0x08, num_samples);
-        put_u32(&mut out, h + 0x0C, num_samples);
+        put_u32(&mut out, h + 0x04, s.rate);
+        put_u32(&mut out, h + 0x08, samples as u32);
+        put_u32(&mut out, h + 0x0C, samples as u32);
         for (i, &coef) in ch.coefs.iter().enumerate() {
             put_u16(&mut out, h + 0x10 + 2 * i, coef as u16);
         }
         put_u32(&mut out, h + 0x30, off as u32);
         put_u32(&mut out, h + 0x34, off as u32);
-        put_u32(&mut out, h + 0x38, u32::from(loop_flag));
-        put_u32(&mut out, h + 0x3C, if loop_flag { num_samples } else { 0xFFFF_FFFF });
-        put_u32(&mut out, h + 0x40, if loop_flag { loop_start } else { 0 });
-        put_u16(&mut out, h + 0x44, if loop_flag { ch.loop_ps } else { 0 });
-        put_u16(&mut out, h + 0x46, if loop_flag { ch.loop_yn1 as u16 } else { 0 });
-        put_u16(&mut out, h + 0x48, if loop_flag { ch.loop_yn2 as u16 } else { 0 });
+        put_u32(&mut out, h + 0x38, u32::from(s.loop_start.is_some()));
+        put_u32(&mut out, h + 0x3C, if s.loop_start.is_some() { samples as u32 } else { 0xFFFF_FFFF });
+        if let Some(ls) = s.loop_start {
+            put_u32(&mut out, h + 0x40, ls as u32);
+            put_u16(&mut out, h + 0x44, ch.loop_ps);
+            put_u16(&mut out, h + 0x46, ch.loop_yn1 as u16);
+            put_u16(&mut out, h + 0x48, ch.loop_yn2 as u16);
+        }
         out[off..off + ch.data.len()].copy_from_slice(&ch.data);
     }
+    // Standard IEEE CRC32 over the concatenated unpadded channel frames (matches shipped BWAV).
+    let crc_data: Vec<u8> = enc.iter().flat_map(|c| c.data.iter().copied()).collect();
+    put_u32(&mut out, 0x08, crc32(&crc_data));
+    out
+}
 
-    // Standard IEEE CRC32 over the concatenated unpadded channel sample buffers (matches shipped BWAV).
-    let mut crc_data = Vec::with_capacity(channels.iter().map(|c| c.data.len()).sum());
-    for ch in &channels {
-        crc_data.extend_from_slice(&ch.data);
+/// The prefetch copy a `BARS` archive keeps of a stream's opening: the same header flagged as
+/// prefetch (`+0x0C` = 1), each channel's first `prefetch_samples`, and per channel the stream
+/// file's data offset at `+0x30` beside this copy's own at `+0x34`.
+pub fn prefetch(full: &[u8], prefetch_samples: usize) -> Vec<u8> {
+    let n = u16_at(full, 0x0E) as usize;
+    let bytes = prefetch_samples.div_ceil(crate::dsp::FRAME_SAMPLES) * 8;
+    let data_start = align_up(0x10 + n * 0x4C, 0x40);
+    let stride = align_up(bytes, 0x40);
+    let mut out = vec![0u8; data_start + n * stride];
+    out[..0x10 + n * 0x4C].copy_from_slice(&full[..0x10 + n * 0x4C]);
+    put_u16(&mut out, 0x0C, 1);
+    for c in 0..n {
+        let h = 0x10 + c * 0x4C;
+        let src = u32_at(full, h + 0x30) as usize;
+        let total = u32_at(full, h + 0x08) as usize;
+        put_u32(&mut out, h + 0x0C, prefetch_samples.min(total) as u32);
+        let dst = data_start + c * stride;
+        put_u32(&mut out, h + 0x34, dst as u32);
+        let take = bytes.min(full.len() - src);
+        out[dst..dst + take].copy_from_slice(&full[src..src + take]);
     }
-    let crc = crc32(&crc_data);
-    put_u32(&mut out, 0x08, crc);
-    Ok(out)
+    out
+}
+
+/// A copy of `bwav` (a stream or its prefetch) with every channel's frames zeroed, which decodes
+/// to silence, and the CRC updated to match.
+pub fn silence(bwav: &[u8]) -> Vec<u8> {
+    let mut out = bwav.to_vec();
+    let n = u16_at(bwav, 0x0E) as usize;
+    let mut crc_len = 0;
+    for c in 0..n {
+        let h = 0x10 + c * 0x4C;
+        let samples = u32_at(bwav, h + 0x08) as usize;
+        let held = if u16_at(bwav, 0x0C) == 1 { u32_at(bwav, h + 0x0C) as usize } else { samples };
+        let off = u32_at(bwav, h + 0x34) as usize;
+        let bytes = (held.div_ceil(crate::dsp::FRAME_SAMPLES) * 8).min(out.len() - off);
+        out[off..off + bytes].fill(0);
+        crc_len += samples.div_ceil(crate::dsp::FRAME_SAMPLES) * 8;
+    }
+    put_u32(&mut out, 0x08, crc32(&vec![0u8; crc_len]));
+    out
+}
+
+/// Convert a Wii `.brstm` into a 48 kHz Switch 2 `.bwav`.
+pub fn brstm_to_bwav(brstm: &[u8]) -> Result<Vec<u8>> {
+    Ok(build(&read_brstm(brstm)?.convert(48000)))
 }
 
 pub(crate) fn crc32(bytes: &[u8]) -> u32 {
@@ -203,10 +289,14 @@ mod tests {
         let bwav = brstm_to_bwav(&rstm).unwrap();
         assert_eq!(&bwav[..4], b"BWAV");
         assert_eq!(u16_at(&bwav, 0x0E), 2);
-        assert_eq!(u32_at(&bwav, 0x10 + 0x04), 32000);
+        assert_eq!(u32_at(&bwav, 0x10 + 0x04), 48000);
+        assert_eq!(u32_at(&bwav, 0x10 + 0x08), 42);
+        assert_eq!(u32_at(&bwav, 0x10 + 0x40), 21);
         assert_eq!(u32_at(&bwav, 0x10 + 0x30), 0xC0);
-        assert_eq!(u32_at(&bwav, 0x5C + 0x30), 0x100);
-        assert_eq!(&bwav[0xC0..0xD0], &[0xAA; 16]);
-        assert_eq!(&bwav[0x100..0x110], &[0xBB; 16]);
+        let pre = prefetch(&bwav, 14);
+        assert_eq!(u16_at(&pre, 0x0C), 1);
+        assert_eq!(u32_at(&pre, 0x10 + 0x0C), 14);
+        assert_eq!(u32_at(&pre, 0x5C + 0x30), u32_at(&bwav, 0x5C + 0x30));
+        assert_eq!(&pre[0xC0..0xC8], &bwav[0xC0..0xC8]);
     }
 }

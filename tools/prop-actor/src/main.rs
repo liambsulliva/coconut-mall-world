@@ -5,11 +5,14 @@
 //! The `unpack`, `textures`, `model`, `kmp`, `scale` and `inspect` subcommands convert and
 //! inspect a Mario Kart Wii course's files for it.
 
+mod bars;
+mod bc;
 mod bfres_writer;
 mod bntx_writer;
 mod brres;
 mod bwav;
 mod convert;
+mod dsp;
 mod inspect;
 mod kcl;
 mod kmp;
@@ -18,6 +21,7 @@ mod minimap;
 mod phive_writer;
 mod resdic;
 mod sarc;
+mod upscale;
 mod wbfs;
 mod wii_szs;
 
@@ -475,50 +479,71 @@ fn main() -> Result<()> {
     if a.strip_race {
         patch_general_format(&a, &mod_root, &mut sizes)?;
     }
-    install_bgm(&a, &mod_root)?;
+    install_bgm(&a, &mod_root, &mut sizes)?;
     write_sizes(&a, &mod_root, &sizes)?;
     println!("{}", a.out.display());
     Ok(())
 }
 
-fn install_bgm(a: &Args, mod_root: &Path) -> Result<()> {
+/// Replace the course's BGM streams. The game streams BGM at 48 kHz, normalizes it by the
+/// loudness its `M_Bgm.bars` metadata records, and starts each stream from a prefetch copy held
+/// in that archive, so each stream is resampled, matched to the vanilla stream's loudness and
+/// patched into the archive with its own prefetch and rescaled music info. `Bridge`, a short
+/// transition from the intro into the main loop, becomes silence of the same length.
+fn install_bgm(a: &Args, mod_root: &Path, sizes: &mut BTreeMap<String, (usize, Option<PathBuf>)>) -> Result<()> {
     if a.bgm_normal.is_none() && a.bgm_fast.is_none() {
         return Ok(());
     }
     let stage = mkwtrack::banc::course_base(&a.course);
     let stage = stage.strip_prefix("Race_").unwrap_or(&stage);
     let stage = stage.split('_').next().unwrap_or(stage);
-    let stream_dir = mod_root.join("Sound/Resource/Stream");
-    fs::create_dir_all(&stream_dir)?;
+    fs::create_dir_all(mod_root.join("Sound/Resource/Stream"))?;
+    let bars_rel = "Sound/Resource/M_Bgm.bars.zs";
+    let bars_path = a.romfs.join(bars_rel);
+    let mut bars = read_file(&bars_path)?;
 
-    let write_track = |src: &Path, names: &[String]| -> Result<()> {
-        let data = if src.extension().is_some_and(|e| e == "bwav") {
-            fs::read(src)?
-        } else {
-            bwav::brstm_to_bwav(&fs::read(src)?)?
-        };
-        for name in names {
-            let rel = format!("Sound/Resource/Stream/{name}");
-            fs::write(mod_root.join(&rel), &data)?;
-            println!("bgm {rel}: {} bytes", data.len());
+    let read = |src: &Path| -> Result<bwav::Stream> {
+        let raw = fs::read(src)?;
+        let s = if src.extension().is_some_and(|e| e == "bwav") { bwav::read_bwav(&raw)? } else { bwav::read_brstm(&raw)? };
+        Ok(s.convert(48000))
+    };
+    let install = |s: &bwav::Stream, name: &str, bars: &mut Vec<u8>| -> Result<()> {
+        let rel = format!("Sound/Resource/Stream/{name}.bwav");
+        let vanilla = bwav::read_bwav(&fs::read(a.romfs.join(&rel))?)?;
+        let (want, have) = (vanilla.loudness(), s.loudness());
+        let gained = s.gained(want - have);
+        let data = bwav::build(&gained);
+        let back = bwav::read_bwav(&data)?;
+        let (mut sig, mut noise) = (0f64, 0f64);
+        for (a, b) in gained.channels.iter().zip(&back.channels) {
+            for (x, y) in a.iter().zip(b) {
+                sig += (*x as f64).powi(2);
+                noise += (*x as f64 - *y as f64).powi(2);
+            }
         }
+        let prefetch_samples = le::u32_at(bars::prefetch_of(bars, name)?, 0x10 + 0x0C) as usize;
+        bars::patch_stream(bars, name, s.samples() as u32, s.loop_start.map(|l| l as u32), &bwav::prefetch(&data, prefetch_samples))?;
+        fs::write(mod_root.join(&rel), &data)?;
+        println!("bgm {rel}: {} bytes, {have:.1} -> {want:.1} LUFS, {:.1} dB SNR", data.len(), 10.0 * (sig / noise.max(1.0)).log10());
         Ok(())
     };
-
     if let Some(normal) = &a.bgm_normal {
-        write_track(
-            normal,
-            &[
-                format!("BGM_Stage_{stage}.bwav"),
-                format!("BGM_Stage_{stage}_Pre.bwav"),
-                format!("BGM_Stage_{stage}_Pre_Short.bwav"),
-                format!("BGM_Stage_{stage}_Bridge.bwav"),
-            ],
-        )?;
+        let s = read(normal)?;
+        for suffix in ["", "_Pre", "_Pre_Short"] {
+            install(&s, &format!("BGM_Stage_{stage}{suffix}"), &mut bars)?;
+        }
+        let name = format!("BGM_Stage_{stage}_Bridge");
+        let rel = format!("Sound/Resource/Stream/{name}.bwav");
+        fs::write(mod_root.join(&rel), bwav::silence(&fs::read(a.romfs.join(&rel))?))?;
+        let quiet = bwav::silence(bars::prefetch_of(&bars, &name)?);
+        bars::replace_prefetch(&mut bars, &name, &quiet)?;
+        println!("bgm {rel}: silent");
     }
     if let Some(fast) = &a.bgm_fast {
-        write_track(fast, &[format!("BGM_Stage_{stage}_Fast.bwav")])?;
+        install(&read(fast)?, &format!("BGM_Stage_{stage}_Fast"), &mut bars)?;
     }
+    fs::write(mod_root.join(bars_rel), compress(&bars)?)?;
+    sizes.insert(bars_rel.to_string(), (bars.len(), Some(bars_path)));
     Ok(())
 }
 
