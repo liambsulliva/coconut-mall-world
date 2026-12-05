@@ -43,6 +43,33 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const TEMPLATE_PART: &str = "CTrkPart000";
+
+/// The narrowest gate on a lap side rail, in metres.
+const LAP_SIDE_RAIL_MIN_WIDTH: f32 = 60.0;
+
+/// How far the escalator treads' UV0 moves each frame, in treads (one tread is one texture
+/// repeat along V).
+const TREAD_SCROLL_PER_FRAME: f32 = 0.02;
+
+/// Scroll UV0 of the materials whose `drive_texcoord0_srt` is 7 (the escalator treads, copied
+/// from a shipped scrolling material) with a ShapeUVAnim extension. Other materials keep still UVs.
+fn add_tread_scroll(root: &mut Byml) {
+    let map = |pairs: Vec<(&str, Byml)>| Byml::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+    let ext = map(vec![
+        ("$type", Byml::Str("game__GameModelInfoExtensionShapeUVAnimGParam".into())),
+        // As the shipped DK elevator: `Amplitude` is the speed and `Translate` the direction.
+        ("FrameAnim", map(vec![("Amplitude", Byml::F32(TREAD_SCROLL_PER_FRAME))])),
+        ("Translate", map(vec![("X", Byml::F32(0.0)), ("Y", Byml::F32(1.0))])),
+    ]);
+    if root.get("GameModelInfo").is_none() {
+        root.insert("GameModelInfo", map(vec![("$type", Byml::Str("game__GameModelInfoGParam".into()))]));
+    }
+    let Some(game) = root.get_mut("GameModelInfo") else { return };
+    match game.get_mut("ModelInfoExtension").and_then(Byml::as_array_mut) {
+        Some(list) => list.push(ext),
+        None => game.insert("ModelInfoExtension", Byml::Array(vec![ext])),
+    }
+}
 const PACKS: [&str; 6] = [
     "actor_general_format",
     "actorinfo_general_format",
@@ -73,6 +100,8 @@ struct Args {
     bgm_fast: Option<PathBuf>,
     vanilla_model: Option<String>,
     model_info_from: Option<String>,
+    /// Hour of day the race runs at, from 0 to 24.
+    race_time: f32,
 }
 
 fn parse_args() -> Result<Args> {
@@ -98,6 +127,7 @@ fn parse_args() -> Result<Args> {
         bgm_fast: None,
         vanilla_model: None,
         model_info_from: None,
+        race_time: 12.0,
     };
     let mut it = env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -136,6 +166,7 @@ fn parse_args() -> Result<Args> {
             "--bgm-fast" => a.bgm_fast = Some(v.into()),
             "--vanilla-model" => a.vanilla_model = Some(v),
             "--model-info-from" => a.model_info_from = Some(v),
+            "--race-time" => a.race_time = v.parse()?,
             _ => return Err(format!("unknown option {flag}").into()),
         }
     }
@@ -384,6 +415,7 @@ fn main() -> Result<()> {
                         set_number(heap, "Default", (bytes / 256.0).ceil() * 256.0)?;
                     }
                 }
+                "modelinfo_general_format" => add_tread_scroll(&mut root),
                 "fmdbsummary_general_format" => {
                     set_vec(&mut root, "BoundingMin", bounds.min)?;
                     set_vec(&mut root, "BoundingMax", bounds.max)?;
@@ -574,12 +606,15 @@ fn patch_general_format(a: &Args, mod_root: &Path, sizes: &mut BTreeMap<String, 
     let cg_key = format!("Gyml/CourseGParam/{course_base}.game__CourseGParam.bgyml");
     if let Some(data) = files.get(&cg_key) {
         let (mut root, ver) = byml::from_bytes(data)?;
-        root.insert("DefaultRaceTime", Byml::F32(12.0));
-        root.insert("DefaultTimeAttackTime", Byml::F32(12.0));
+        root.insert("DefaultRaceTime", Byml::F32(a.race_time));
+        root.insert("DefaultTimeAttackTime", Byml::F32(a.race_time));
         root.insert("ForceUseTime", Byml::Bool(true));
+        // Hold that hour for the whole race; with day-time change on, the light drifts between laps.
+        root.insert("IsEnableDayTimeChange", Byml::Bool(false));
+        root.insert("DayTimeChangeRange", Byml::I32(0));
         root.insert("IsForbidEnvirionmentalEffect", Byml::Bool(true));
         files.insert(cg_key.clone(), byml::to_bytes(&root, ver, false)?);
-        println!("general_format: patched {cg_key} (midday, no weather)");
+        println!("general_format: patched {cg_key} (hour {}, no weather)", a.race_time);
     }
 
     // Midday sky highlights clip on the open atrium and parking lot, so let the noon auto exposure
@@ -777,8 +812,9 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
     // 3. Parse KMP once (if supplied) for enemy route, full-width CKPT lap loop, item boxes, fountains and cars.
     let mut kmp_enpt_loop: Vec<[f32; 3]> = vec![];
     let mut kmp_ckpt_loop: Vec<[f32; 3]> = vec![];
-    // Every CKPT as a lap gate: position, gate width in metres, and the gates it leads to.
-    let mut lap_gates: Vec<([f32; 3], f32, Vec<usize>)> = vec![];
+    // Every CKPT as a lap gate: position, gate width in metres, the gates it leads to, and the
+    // checkpoint line from its left end to its right end in world X and Z.
+    let mut lap_gates: Vec<([f32; 3], f32, Vec<usize>, [f32; 2])> = vec![];
     // CKPH groups: first CKPT, length, and the groups that follow.
     let mut lap_groups: Vec<(usize, usize, Vec<usize>)> = vec![];
     let mut item_boxes: Vec<Vec3> = vec![];
@@ -825,7 +861,7 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
             Err(_) => vec![],
         };
         let mut gate_mid: Vec<[f64; 2]> = vec![[0.0; 2]; ckpt.len()];
-        lap_gates = vec![([0.0; 3], 0.0, vec![]); ckpt.len()];
+        lap_gates = vec![([0.0; 3], 0.0, vec![], [0.0; 2]); ckpt.len()];
         for (g, h) in ckph.iter().enumerate() {
             let (start, len) = (h["start"][0] as usize, h["length"][0] as usize);
             lap_groups.push((start, len, h["next"].iter().map(|&v| v as usize).filter(|&n| n < ckph.len() && n != g).collect()));
@@ -833,13 +869,14 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
                 let (l, r) = (&ckpt[i]["left"], &ckpt[i]["right"]);
                 let (mx, mz) = ((l[0] + r[0]) * 0.5, (l[1] + r[1]) * 0.5);
                 let p = to_world([mx, origin[1], mz]);
-                let width = ((l[0] - r[0]).hypot(l[1] - r[1]) * convert::SCALE[0]) as f32 + 12.0;
+                let width = ((l[0] - r[0]).hypot(l[1] - r[1]) * convert::SCALE[0]) as f32 + 24.0;
                 let next = if i + 1 < start + len {
                     vec![i + 1]
                 } else {
                     h["next"].iter().map(|&v| v as usize).filter(|&n| n < ckph.len() && n != g).map(|n| ckph[n]["start"][0] as usize).collect()
                 };
-                lap_gates[i] = ([p[0], 0.0, p[2]], width, next);
+                let (wl, wr) = (to_world([l[0], origin[1], l[1]]), to_world([r[0], origin[1], r[1]]));
+                lap_gates[i] = ([p[0], 0.0, p[2]], width, next, [wr[0] - wl[0], wr[2] - wl[2]]);
                 gate_mid[i] = [mx, mz];
             }
         }
@@ -1067,6 +1104,9 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
                 }
             }
         }
+        if is_lap && !lap_gates.is_empty() {
+            lap_branches.extend(lap_side_rails(r, &lap_gates, &lap_groups));
+        }
     }
     kept_rails.extend(lap_branches);
     document.root.insert("Rails", Byml::Array(kept_rails));
@@ -1242,12 +1282,67 @@ fn write_sizes(a: &Args, mod_root: &Path, sizes: &BTreeMap<String, (usize, Optio
     Ok(())
 }
 
+/// Rails for the Wii checkpoint branches the full-width loop skips (the shortcut tunnel), so
+/// karts on them stay on the lap path. Each is entered from the loop node nearest where the Wii
+/// branch leaves and leads back to the loop node nearest where it rejoins, with gates at least
+/// `LAP_SIDE_RAIL_MIN_WIDTH` wide. The loop itself is unchanged.
+fn lap_side_rails(lap: &mut Byml, gates: &[([f32; 3], f32, Vec<usize>, [f32; 2])], groups: &[(usize, usize, Vec<usize>)]) -> Vec<Byml> {
+    let mut rails = build_lap_rails(lap, gates, groups);
+    if rails.len() < 2 {
+        return vec![];
+    }
+    rails.remove(0);
+    let main: Vec<(u64, [f32; 3])> =
+        lap.array("Points").iter().filter_map(|p| Some((p.u64_of("Hash")?, p.vec3("Translation", [0.0; 3])))).collect();
+    let nearest = |q: [f32; 3]| {
+        let d = |p: [f32; 3]| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2);
+        main.iter().min_by(|a, b| d(a.1).total_cmp(&d(b.1))).map(|m| m.0)
+    };
+    let link = |src: u64, dst: u64| {
+        let mut l = Byml::map();
+        l.insert("Dst", Byml::U64(dst));
+        l.insert("Gyaml", Byml::Str("Work/Gyml/LinkDefGParam/BasicSignal.gear__LinkDefGParam.gyml".into()));
+        l.insert("Name", Byml::Str("BasicSignal".into()));
+        l.insert("Src", Byml::U64(src));
+        l
+    };
+    let mut entries = vec![];
+    for rail in &mut rails {
+        let pts = rail.array_mut("Points");
+        for p in pts.iter_mut() {
+            let w = byml::vec3(p.get("RectSize"), [0.0; 3])[0];
+            p.insert("RectSize", Byml::floats(&[w.max(LAP_SIDE_RAIL_MIN_WIDTH), 160.0]));
+        }
+        let (Some(first), Some(last)) = (pts.first().and_then(|p| p.u64_of("Hash")), pts.last().and_then(|p| p.u64_of("Hash"))) else { continue };
+        // build_lap_rails numbers a CKPT's node by its index in the low bits.
+        let first_ckpt = (first & 0xFFFF_FFFF) as usize;
+        let Some(g) = groups.iter().position(|(s, n, _)| (*s..s + n).contains(&first_ckpt)) else { continue };
+        let leave = groups.iter().find(|(_, _, next)| next.contains(&g)).map(|(s, n, _)| s + n - 1);
+        let rejoin = groups[g].2.first().map(|&n| groups[n].0);
+        let (Some(from), Some(to)) = (leave.and_then(|i| nearest(gates[i].0)), rejoin.and_then(|i| nearest(gates[i].0))) else { continue };
+        if let Some(p) = pts.last_mut() {
+            p.insert("Links", Byml::Array(vec![link(last, to)]));
+        }
+        entries.push((from, first));
+    }
+    for p in lap.array_mut("Points") {
+        let Some(h) = p.u64_of("Hash") else { continue };
+        for &(_, first) in entries.iter().filter(|e| e.0 == h) {
+            match p.get_mut("Links").and_then(Byml::as_array_mut) {
+                Some(links) => links.push(link(h, first)),
+                None => p.insert("Links", Byml::Array(vec![link(h, first)])),
+            }
+        }
+    }
+    rails
+}
+
 /// Rebuild `LapPathGraph` from the Wii checkpoints: one node per CKPT, gates as wide as each
 /// checkpoint line, the main loop (following each group's first successor from group 0) in
 /// `template`'s rail and every other CKPH group as a branch rail. Points connect in order, and
 /// explicit links join a branch to the main loop and close the loop. The first node keeps the
 /// template's start node hash.
-fn build_lap_rails(template: &Byml, gates: &[([f32; 3], f32, Vec<usize>)], groups: &[(usize, usize, Vec<usize>)]) -> Vec<Byml> {
+fn build_lap_rails(template: &Byml, gates: &[([f32; 3], f32, Vec<usize>, [f32; 2])], groups: &[(usize, usize, Vec<usize>)]) -> Vec<Byml> {
     let tpl_pts = template.array("Points");
     let Some(tpl_pt) = tpl_pts.first().cloned() else { return vec![template.clone()] };
     let rail_hash = template.u64_of("Hash").unwrap_or(0);
@@ -1285,7 +1380,7 @@ fn build_lap_rails(template: &Byml, gates: &[([f32; 3], f32, Vec<usize>)], group
                 .iter()
                 .enumerate()
                 .map(|(k, &i)| {
-                    let (pos, width, next) = &gates[i];
+                    let (pos, width, next, line) = &gates[i];
                     let mut p = tpl_pt.clone();
                     if i != 0 {
                         p.remove("Dynamic");
@@ -1295,11 +1390,19 @@ fn build_lap_rails(template: &Byml, gates: &[([f32; 3], f32, Vec<usize>)], group
                     p.insert("InstanceId", Byml::Str(uuid(node_hash(i))));
                     p.insert("Parent", Byml::U64(rail_hash_of(r)));
                     let ahead = next.first().map_or(*pos, |&n| gates[n].0);
-                    let yaw = (ahead[0] - pos[0]).atan2(ahead[2] - pos[2]);
+                    // The gate lies along its Wii checkpoint line and faces whichever side of it the
+                    // next gate is on.
+                    let mut fwd = [-line[1], line[0]];
+                    if fwd[0] * (ahead[0] - pos[0]) + fwd[1] * (ahead[2] - pos[2]) < 0.0 {
+                        fwd = [line[1], -line[0]];
+                    }
+                    let yaw = fwd[0].atan2(fwd[1]);
                     p.insert("Translation", Byml::floats(pos));
                     p.insert("Rotate", Byml::floats(&[0.0, yaw, 0.0]));
-                    p.insert("RectSize", Byml::floats(&[*width, 38.4]));
-                    p.insert("RectOffset", Byml::floats(&[0.0, 10.0]));
+                    // As tall as the full-width layout's gates, so ramps and escalators between
+                    // floors stay inside them.
+                    p.insert("RectSize", Byml::floats(&[*width, 160.0]));
+                    p.insert("RectOffset", Byml::floats(&[0.0, 0.0]));
                     // A node links to every successor that isn't simply the next node in its rail.
                     let links: Vec<Byml> = next
                         .iter()

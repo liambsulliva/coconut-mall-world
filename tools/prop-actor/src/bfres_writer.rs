@@ -222,6 +222,12 @@ pub struct Donor {
     pool: (usize, usize),
     sec0_end: usize,
     pub materials: BTreeMap<String, usize>,
+    /// Further models to copy materials from. Their materials must use the same shader and
+    /// option lists as this one's, because every material shares this model's ShaderAssign.
+    pub extra: Vec<Donor>,
+    /// Shader parameters to overwrite in copies of a donor material: material name to
+    /// (byte offset in its parameter block, value).
+    pub params: HashMap<String, Vec<(usize, f32)>>,
 }
 
 impl Donor {
@@ -255,7 +261,7 @@ impl Donor {
         let fmat = u64_at(&d, fmdl + 0x38) as usize;
         let count = u16_at(&d, fmdl + 0x6C) as usize;
         let materials = (0..count).map(|i| fmat + 0xB0 * i).map(|o| (str_at(&d, u64_at(&d, o + 8) as usize), o)).collect();
-        Ok(Donor { d, ptrs, targets, pool, sec0_end, materials })
+        Ok(Donor { d, ptrs, targets, pool, sec0_end, materials, extra: vec![], params: HashMap::new() })
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self> {
@@ -263,10 +269,19 @@ impl Donor {
     }
 
     /// The material's sampler names, in order.
+    /// The donor (this one or one of `extra`) that has the material.
+    fn owner(&self, material: &str) -> Option<&Donor> {
+        if self.materials.contains_key(material) {
+            return Some(self);
+        }
+        self.extra.iter().find(|e| e.materials.contains_key(material))
+    }
+
     pub fn samplers(&self, name: &str) -> Vec<String> {
-        let off = u64_at(&self.d, self.materials[name] + 0x38) as usize;
-        let n = u32_at(&self.d, off + 4) as usize;
-        (1..=n).map(|i| str_at(&self.d, u64_at(&self.d, off + 8 + 16 * i + 8) as usize)).collect()
+        let o = self.owner(name).unwrap_or(self);
+        let off = u64_at(&o.d, o.materials[name] + 0x38) as usize;
+        let n = u32_at(&o.d, off + 4) as usize;
+        (1..=n).map(|i| str_at(&o.d, u64_at(&o.d, off + 8 + 16 * i + 8) as usize)).collect()
     }
 
     /// The material's texture names, in sampler order.
@@ -338,12 +353,15 @@ impl Donor {
 
     fn clone_material(&self, b: &mut Builder, fmat_off: usize, part: &Part, index: u16) -> Result<()> {
         let donor = &part.donor_material;
-        let src = *self.materials.get(donor).ok_or_else(|| format!("donor has no material {donor}"))?;
-        let (assign_src, assign) = self.shared_assign(b);
-        put(&mut b.buf, fmat_off, &self.d[src..src + 0xB0]);
-        self.fix_ptrs(b, src, fmat_off, 0xB0, &mut HashMap::from([(assign_src, Cloned::Off(assign))]));
+        let owner = self.owner(donor).ok_or_else(|| format!("donor has no material {donor}"))?;
+        let src = owner.materials[donor];
+        let (_, assign) = self.shared_assign(b);
+        // The material's ShaderInfo points at its own model's ShaderAssign; point it at this one's.
+        let owner_assign = u64_at(&owner.d, u64_at(&owner.d, 0x28) as usize + 0x48) as usize;
+        put(&mut b.buf, fmat_off, &owner.d[src..src + 0xB0]);
+        owner.fix_ptrs(b, src, fmat_off, 0xB0, &mut HashMap::from([(owner_assign, Cloned::Off(assign))]));
         b.fix_str(fmat_off + 0x08, &part.material);
-        let samplers = self.samplers(donor);
+        let samplers = owner.samplers(donor);
         let unknown: Vec<_> = part.textures.keys().filter(|k| !samplers.contains(k)).collect();
         if !unknown.is_empty() {
             return Err(format!("{donor} has no sampler {unknown:?}"));
@@ -353,6 +371,16 @@ impl Donor {
         for (k, s) in samplers.iter().enumerate() {
             if let Some(t) = part.textures.get(s) {
                 b.fix_str(tex_arr + 8 * k, t);
+            }
+        }
+        // Every copy has its own parameter block (FMAT +0x58, size at +0xA8).
+        if let Some(over) = self.params.get(donor) {
+            let (block, size) = (u64_at(&b.buf, fmat_off + 0x58) as usize, u64_at(&b.buf, fmat_off + 0xA8) as usize);
+            for &(off, v) in over {
+                if off + 4 > size {
+                    return Err(format!("{donor} has no parameter at {off:#x}"));
+                }
+                put(&mut b.buf, block + off, &v.to_le_bytes());
             }
         }
         put_u16(&mut b.buf, fmat_off + 0xA0, index);

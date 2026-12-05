@@ -873,7 +873,7 @@ fn inspect_wii_materials(path: &Path) -> Result<()> {
             }
             let tris: usize = m.draws.iter().filter(|x| x.mat_id == d.mat_id).map(|x| m.objects[x.obj_id as usize].indices.len() / 3).sum();
             let tex: Vec<String> = mat.textures.iter().map(|t| format!("{t}{}", if alpha.get(t) == Some(&true) { "(a)" } else { "" })).collect();
-            println!("{:<14} {} cutout={} tris={tris:<5} {:?}", mat.name, if d.xlu { "XLU" } else { "opa" }, mat.cutout, tex);
+            println!("{:<14} {} cutout={} tris={tris:<5} {:?} wrap {:?} srt {:?}", mat.name, if d.xlu { "XLU" } else { "opa" }, mat.cutout, tex, mat.wraps, mat.srts);
         }
     }
     Ok(())

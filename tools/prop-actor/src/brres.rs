@@ -283,6 +283,10 @@ pub struct Material {
     pub cutout: bool,
     /// Texture names, one per layer.
     pub textures: Vec<String>,
+    /// Each layer's S and T wrap mode: 0 clamp, 1 repeat, 2 mirror.
+    pub wraps: Vec<[u32; 2]>,
+    /// Each layer's static texture SRT: scale x, scale y, rotation in degrees, translation x, y.
+    pub srts: Vec<[f32; 5]>,
 }
 
 fn material(d: &[u8], off: usize) -> Result<Material> {
@@ -290,16 +294,26 @@ fn material(d: &[u8], off: usize) -> Result<Material> {
     let num_layers = r.u32(off + 0x2C)? as usize;
     let layer_off = r.i32(off + 0x30)?;
     let mut textures = vec![];
+    let mut wraps = vec![];
+    let mut srts = vec![];
     if (1..=16).contains(&num_layers) && layer_off > 0 && off + layer_off as usize + num_layers * 0x34 <= d.len() {
         for i in 0..num_layers {
             let lo = off + layer_off as usize + i * 0x34;
             textures.push(cstr(d, rel(lo, r.i32(lo)?)));
+            wraps.push([r.u32(lo + 0x18)?, r.u32(lo + 0x1C)?]);
+        }
+        for i in 0..num_layers.min(8) {
+            let so = off + 0x1B0 + i * 0x14;
+            let f = |k: usize| r.u32(so + k * 4).map(f32::from_bits);
+            srts.push([f(0)?, f(1)?, f(2)?, f(3)?, f(4)?]);
         }
     }
     Ok(Material {
         name: cstr(d, rel(off, r.i32(off + 0x08)?)),
         cutout: r.u8(off + 0x1C)? == 0,
         textures,
+        wraps,
+        srts,
     })
 }
 
@@ -525,6 +539,22 @@ fn folders(d: &[u8]) -> Result<BTreeMap<String, usize>> {
 fn textures(d: &[u8], folders: &BTreeMap<String, usize>) -> Result<BTreeMap<String, Texture>> {
     let Some(&off) = folders.get("Textures(NW4R)") else { return Ok(BTreeMap::new()) };
     group(d, off)?.into_iter().map(|(n, o)| Ok((n.clone(), decode_tex0(d, o, &n)?))).collect()
+}
+
+/// The axes (S, T) each texture is mirror-wrapped on by any material layer, for the textures
+/// that have one.
+pub fn mirror_axes(models: &[Model]) -> BTreeMap<String, [bool; 2]> {
+    let mut out: BTreeMap<String, [bool; 2]> = BTreeMap::new();
+    for mat in models.iter().flat_map(|m| &m.materials) {
+        for (name, wrap) in mat.textures.iter().zip(&mat.wraps) {
+            if wrap.contains(&2) {
+                let axes = out.entry(name.clone()).or_default();
+                axes[0] |= wrap[0] == 2;
+                axes[1] |= wrap[1] == 2;
+            }
+        }
+    }
+    out
 }
 
 /// Decoded TEX0 textures only, by name.
