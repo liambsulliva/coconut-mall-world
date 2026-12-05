@@ -6,7 +6,7 @@ Tools for porting Mario Kart Wii's Coconut Mall into a Mario Kart World (Switch 
 
 ## Game files
 
-No game files or keys are committed to this repo because the RomFS assets are copyrighted. `extracted/`, `tmp/`, `out/`, `romfs/`, and game formats (`.zs`, `.bfres`, `.bntx`, `.byml`, `.sarc`, `.szs`, `.brres`, `.kmp`, `.kcl`, `.wbfs`, `.nup`, `.keys`) are listed in [.gitignore](.gitignore). On macOS with `mac-run`, `extracted/` in the run folder links to `~/Developer/coconut-mall-world/extracted`.
+No game files or keys are committed to this repo because the RomFS assets are copyrighted. `extracted/`, `tmp/`, `out/`, `romfs/`, and game formats (`.zs`, `.bfres`, `.bntx`, `.byml`, `.bgyml`, `.sarc`, `.msarc`, `.rsizetable`, `.bphsh`, `.bphsc`, `.bwav`, `.szs`, `.brres`, `.kmp`, `.kcl`, `.brstm`, `.wbfs`, `.nup`, `.keys`) are listed in [.gitignore](.gitignore). On macOS with `mac-run`, `extracted/` in the run folder links to `~/Developer/coconut-mall-world/extracted`.
 
 ### Mario Kart World
 
@@ -51,8 +51,8 @@ Convert textures, geometry, and collision with:
 
 ```bash
 cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- textures extracted/mod/model extracted/wii/shopping_course/course_model.brres extracted/wii/shopping_course/vrcorn_model.brres
-cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- model COURSE.brres OUT.bfres.zs FILE_NAME MODEL_NAME [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] [--kmp COURSE.kmp] [--skybox VRCORN.brres]
-cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- collision COURSE.kcl OUT.bphsh.zs [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] [--kmp COURSE.kmp]
+cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- model COURSE.brres OUT.bfres.zs FILE_NAME MODEL_NAME [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] [--kmp COURSE.kmp] [--skybox VRCORN.brres] [--escalator ESCALATOR.brres]
+cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- collision COURSE.kcl OUT.bphsh.zs [ANCHOR_X ANCHOR_Y ANCHOR_Z YAW_DEG] [--kmp COURSE.kmp] [--escalator-kcl ESCALATOR.kcl]
 ```
 
 ## Known limitations
