@@ -57,7 +57,7 @@ cargo run --release --manifest-path tools/prop-actor/Cargo.toml -- collision COU
 
 ## Known limitations
 
-The escalators don't carry karts. On the Wii, Coconut Mall's escalator belts are moving ground that pushes karts along them, and Mario Kart World has no moving-ground object to port that to. The port draws the belts standing still and gives their collision the boost tag (Phive tag `3`), so karts still climb and descend them at speed. This comes from what Mario Kart World's objects support, and a converter change can't fix it.
+The escalators don't carry karts. On the Wii, Coconut Mall's escalator belts are moving ground that pushes karts along them, and Mario Kart World has no moving-ground object to port that to. The tread textures scroll, and the belts use the boost collision tag (Phive tag `3`) so karts can climb and descend them at speed. This comes from what Mario Kart World's objects support, and a converter change can't fix it.
 
 ## Testing
 
