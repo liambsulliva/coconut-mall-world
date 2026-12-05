@@ -61,7 +61,30 @@ pub fn textures(args: &[String]) -> Result<()> {
     let (mut found, mut imgs) = (vec![], vec![]);
     for bp in brres_paths {
         let source = Path::new(bp).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        for (wii_name, tex) in brres::load_textures(&fs::read(bp)?).map_err(|e| format!("{bp}: {e}"))? {
+        let mut textures = brres::load_textures(&fs::read(bp)?).map_err(|e| format!("{bp}: {e}"))?;
+        if let Some(crowd) = textures.get("sh_kankyaku.1").cloned() {
+            if let Some(poster) = textures.get_mut("sh_miikanban") {
+                if (poster.width, poster.height, crowd.width, crowd.height) == (512, 1024, 512, 64) {
+                    for y in 604..744 {
+                        for x in 355..471 {
+                            let offset = 4 * (y * 512 + x);
+                            if poster.rgba[offset + 3] == 0 {
+                                let sx = 22 + (x - 355) * 18 / 116;
+                                let sy = 6 + (y - 604) * 23 / 140;
+                                let src = 4 * (sy * 512 + sx);
+                                let color = if crowd.rgba[src + 3] > 0 {
+                                    &crowd.rgba[src..src + 4]
+                                } else {
+                                    &[255, 192, 32, 255]
+                                };
+                                poster.rgba[offset..offset + 4].copy_from_slice(color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (wii_name, tex) in textures {
             if found.iter().any(|(n, _)| n == &wii_name) {
                 continue;
             }
@@ -74,6 +97,14 @@ pub fn textures(args: &[String]) -> Result<()> {
                 px[0] = (luma + (r - luma) * 1.16).clamp(0.0, 255.0) as u8;
                 px[1] = (luma + (g - luma) * 1.16).clamp(0.0, 255.0) as u8;
                 px[2] = (luma + (b - luma) * 1.16).clamp(0.0, 255.0) as u8;
+            }
+            // The fountain pool's wave texture is grey; the Wii tints it in TEV.
+            if wii_name == "ef_wave1P_Mip" {
+                for px in lifted.chunks_exact_mut(4) {
+                    for (c, k) in [1.1f32, 1.9, 2.6].iter().enumerate() {
+                        px[c] = (px[c] as f32 * k).min(255.0) as u8;
+                    }
+                }
             }
             imgs.push(upscale::Image { rgba: lifted, width: tex.width as usize, height: tex.height as usize });
             found.push((wii_name, (source.clone(), tex.has_alpha)));
@@ -232,17 +263,6 @@ pub fn model(args: &[String]) -> Result<()> {
     let tile_mix = switch_tex_name("Tile", "Mix");
     let metal_mix = switch_tex_name("Metal", "Mix");
 
-    let uv_span = |arr: &[[f64; 2]]| -> f64 {
-        let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-        for p in arr {
-            x0 = x0.min(p[0]);
-            x1 = x1.max(p[0]);
-            y0 = y0.min(p[1]);
-            y1 = y1.max(p[1]);
-        }
-        (x1 - x0).max(y1 - y0)
-    };
-
     let course = brres::load(&fs::read(src)?).map_err(|e| format!("{src}: {e}"))?;
     let mut parts = vec![];
     for m in &course.models {
@@ -253,7 +273,7 @@ pub fn model(args: &[String]) -> Result<()> {
                 continue;
             }
             // Skip volumetric spotlight cones (rendered as solid white walls without additive
-            // blending) and static Wii boost strips (replaced with Mario Kart World dash panels).
+            // blending) and boost strips covered by Mario Kart World dash panels.
             if matches!(mat.name.as_str(), "spot_m" | "ef_dushBoard") {
                 continue;
             }
@@ -266,11 +286,15 @@ pub fn model(args: &[String]) -> Result<()> {
             let has_alpha = tex
                 .and_then(|t| course.textures.get(t))
                 .is_some_and(|t| t.has_alpha);
-            // Treat translucent fountain water (`water_m`) as cutout so transparent spray pixels
-            // do not render as solid black spikes.
-            let is_cutout = (mat.cutout || mat.name == "water_m") && has_alpha;
+            // Any albedo with alpha is cut out: alpha-tested materials and road-marking decals
+            // (`z_road_line_m`) that the Wii blends over the road and that would otherwise draw
+            // their whole quad.
+            // The fountain pool surface (`ef_sea`) is translucent on the Wii; cut it out with its wave
+            // mask so the pool floor shows between the ripples.
+            let is_pool = mat.name == "ef_sea";
+            let is_cutout = has_alpha || is_pool;
             let mix_tex = match mat.name.as_str() {
-                "yuka1_m" | "yuka2_m" | "glass_m" | "water_m" | "ef_sea" => &tile_mix,
+                "yuka1_m" | "yuka2_m" | "glass_m" | "water_m" => &tile_mix,
                 "pole_m" | "fence_m" | "decoration_m" => &metal_mix,
                 _ => &matte_mix,
             };
@@ -280,40 +304,41 @@ pub fn model(args: &[String]) -> Result<()> {
             if let Some(t) = tex {
                 textures.insert("_a0".to_string(), switch_tex_name(t, "Alb"));
                 if is_cutout {
-                    textures.insert("_msk0".to_string(), switch_tex_name(t, "Msk"));
+                    textures.insert("_msk0".to_string(), switch_tex_name(if is_pool { "ef_wave_indMip" } else { t }, "Msk"));
                 }
             }
             let mut positions: Vec<[f64; 3]> = obj.positions.iter().map(|&p| place(p)).collect();
             let mut normals: Vec<[f64; 3]> = obj.normals.iter().map(|&n| turn(n)).collect();
-            let mut uvs = if has_shadow && obj.has_uv1 && uv_span(&obj.uv1) > uv_span(&obj.uvs) {
-                obj.uv1.clone()
-            } else {
-                obj.uvs.clone()
-            };
+            // With a `sh_shadow` lightmap, one UV set carries the whole-course lightmap (about one
+            // unit across) and the other the tiled albedo, which spans more.
+            let mut uvs = if has_shadow && obj.has_uv1 && uv_span(&obj.uv1) > uv_span(&obj.uvs) { obj.uv1.clone() } else { obj.uvs.clone() };
             let mut indices = obj.indices.clone();
-
-            // Keep only overhead skylight glass from `glass_m` (drop opaque vertical balcony
-            // slabs) and make roof skylight + fountain water double-sided so they never backface-cull.
-            if mat.name == "glass_m" {
-                let mut kept = Vec::with_capacity(indices.len());
+            if tex == Some("sh_decoration2") && obj.has_uv1 {
+                let mut signs = Vec::new();
                 for tri in indices.chunks_exact(3) {
-                    let (p0, p1, p2) = (positions[tri[0] as usize], positions[tri[1] as usize], positions[tri[2] as usize]);
-                    let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                    let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                    let nx = e1[1] * e2[2] - e1[2] * e2[1];
-                    let ny = e1[2] * e2[0] - e1[0] * e2[2];
-                    let nz = e1[0] * e2[1] - e1[1] * e2[0];
-                    let len = (nx * nx + ny * ny + nz * nz).sqrt();
-                    let min_y = p0[1].min(p1[1]).min(p2[1]);
-                    if len > 1e-6 && (ny / len).abs() > 0.35 && (min_y > 12.0 || (ny / len).abs() > 0.995) {
-                        kept.extend_from_slice(tri);
+                    if tri.iter().all(|&i| {
+                        let [u, v] = obj.uv1[i as usize];
+                        u.rem_euclid(1.0) <= 0.51 && (0.51..=1.0).contains(&v)
+                    }) {
+                        let p = [0, 1, 2].map(|a| tri.iter().map(|&i| positions[i as usize][a]).sum::<f64>() / 3.0);
+                        signs.push(p);
                     }
                 }
-                if kept.is_empty() {
-                    continue;
-                }
-                indices = kept;
+                let upper: Vec<_> = signs.iter().filter(|p| signs.iter().any(|q|
+                    (p[0] - q[0]).hypot(p[2] - q[2]) < 0.03 && p[1] - q[1] > 8.0
+                )).collect();
+                indices = indices.chunks_exact(3).filter(|tri| {
+                    let p = [0, 1, 2].map(|a| tri.iter().map(|&i| positions[i as usize][a]).sum::<f64>() / 3.0);
+                    !upper.iter().any(|q| (p[0]-q[0]).hypot(p[2]-q[2]) < 12.0 && (p[1]-q[1]).abs() < 4.0)
+                }).flatten().copied().collect();
             }
+            if is_pool {
+                // The Wii tiles the wave layers 16 to 20 times per UV unit through texture SRTs.
+                for uv in &mut uvs {
+                    *uv = [uv[0] * 16.0, uv[1] * 16.0];
+                }
+            }
+
             if matches!(mat.name.as_str(), "glass_m" | "water_m") {
                 let base = positions.len() as u32;
                 let back_nrm: Vec<[f64; 3]> = normals.iter().map(|n| [-n[0], -n[1], -n[2]]).collect();
@@ -327,6 +352,31 @@ pub fn model(args: &[String]) -> Result<()> {
                 indices.extend(back_ix);
             }
 
+            if is_pool {
+                // `ef_sea` also holds the open sea past the parking lot, level with the lot floor
+                // (more than 50 m across); that part stays opaque.
+                let (mut sea, mut pool) = (vec![], vec![]);
+                for tri in indices.chunks_exact(3) {
+                    let xs = tri.iter().map(|&i| positions[i as usize][0]);
+                    let wide = xs.clone().fold(f64::MIN, f64::max) - xs.fold(f64::MAX, f64::min) > 50.0;
+                    if wide { sea.extend_from_slice(tri) } else { pool.extend_from_slice(tri) }
+                }
+                if !sea.is_empty() {
+                    let mut sea_tex = textures.clone();
+                    sea_tex.remove("_msk0");
+                    parts.push(Part {
+                        name: format!("{}_{k}_{}_sea", m.name, obj.name),
+                        material: format!("{}_{k}_sea", mat.name),
+                        donor_material: material.clone(),
+                        textures: sea_tex,
+                        positions: positions.clone(),
+                        normals: normals.clone(),
+                        uvs: uvs.clone(),
+                        indices: sea,
+                    });
+                }
+                indices = pool;
+            }
             parts.push(Part {
                 name: format!("{}_{k}_{}", m.name, obj.name),
                 material: format!("{}_{k}", mat.name),
@@ -355,8 +405,7 @@ pub fn model(args: &[String]) -> Result<()> {
                 let (rc, rs) = (ry.cos(), ry.sin());
                 // `0x0260` (`escalator_group`) spawns two side-by-side belts flanking the center divider;
                 // `0x025e` spawns a single center belt.
-                let offsets: &[f64] = if id == 0x0260 { &[-1250.0, 1250.0] } else { &[0.0] };
-                for &x_off in offsets {
+                for &(x_off, x_scale) in escalator_lanes(id) {
                     for (dk, d) in m.draws.iter().enumerate() {
                         let obj = &m.objects[d.obj_id as usize];
                         let mat = &m.materials[d.mat_id as usize];
@@ -370,7 +419,7 @@ pub fn model(args: &[String]) -> Result<()> {
                             textures.insert("_a0".to_string(), switch_tex_name(t, "Alb"));
                         }
                         let xform_p = |p: [f64; 3]| {
-                            let [sx, sy, sz] = [(p[0] + x_off) * gscale[0], p[1] * gscale[1], p[2] * gscale[2]];
+                            let [sx, sy, sz] = [(p[0] * x_scale + x_off) * gscale[0], p[1] * gscale[1], p[2] * gscale[2]];
                             let (wx, wz) = (rc * sx + rs * sz, -rs * sx + rc * sz);
                             place([gpos[0] + wx, gpos[1] + sy, gpos[2] + wz])
                         };
@@ -509,8 +558,13 @@ pub fn collision(args: &[String]) -> Result<()> {
     let mut tris = Vec::with_capacity(kcl_tris.len());
     let (mut n_road, mut n_off, mut n_wall, mut n_boost, mut n_skip) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut start_floor_y: Option<f64> = None;
+    let mut item_walls: Vec<CollisionTri> = vec![];
+    let fountains: Vec<_> = parsed_kmp.iter().flat_map(|k| k.rows("GOBJ")).filter(|r| r["id"][0] == 11.0).map(|r| kmp::vec3(r, "pos")).collect();
     for t in &kcl_tris {
-        let tag = match kcl::classify(t.flag) {
+        let basin = t.flag == 0x0042 && fountains.iter().any(|p| t.v.iter().all(|v|
+            (v[0] - p[0]).hypot(v[2] - p[2]) * SCALE[0] < 15.0 && (v[1] - p[1]).abs() * SCALE[1] < 4.0
+        ));
+        let tag = match if basin { Some(kcl::Surface::Road) } else { kcl::classify(t.flag) } {
             Some(kcl::Surface::Road) => {
                 n_road += 1;
                 0
@@ -519,13 +573,19 @@ pub fn collision(args: &[String]) -> Result<()> {
                 n_off += 1;
                 1
             }
+            // Invisible walls (type 0x0d) keep the unridable wall so karts can't ride the course edge.
             Some(kcl::Surface::Wall) => {
                 n_wall += 1;
-                2
+                if t.flag & 0x1f == 0x0d { 2 } else { 5 }
             }
             Some(kcl::Surface::Boost) => {
                 n_boost += 1;
                 3
+            }
+            // Item-only walls (type 0x0e) are kept aside: the ones shaped like pillars become solid.
+            None if t.flag & 0x1f == 0x0e => {
+                item_walls.push(CollisionTri { v: [place(t.v[0]), place(t.v[1]), place(t.v[2])], tag: 4 });
+                continue;
             }
             None => {
                 n_skip += 1;
@@ -543,6 +603,15 @@ pub fn collision(args: &[String]) -> Result<()> {
         }
         tris.push(CollisionTri { v, tag });
     }
+    let (mut n_pole, mut n_pillars) = tag_pillars(&mut tris);
+    // The Wii lets karts through some pillars (item-only walls); make them solid poles too.
+    let solid = pillar_groups(&item_walls, |_| true);
+    n_skip += item_walls.len() - solid.iter().map(Vec::len).sum::<usize>();
+    n_pillars += solid.len();
+    for g in solid {
+        n_pole += g.len();
+        tris.extend(g.into_iter().map(|i| item_walls[i]));
+    }
     let mut n_esc = 0usize;
     if let (Some(ek_path), Some(k)) = (&esc_kcl_path, &parsed_kmp) {
         let esc_tris = kcl::parse(&fs::read(ek_path)?)?;
@@ -558,16 +627,15 @@ pub fn collision(args: &[String]) -> Result<()> {
             let (rc, rs) = (ry.cos(), ry.sin());
             // Tag all escalator belts as Phive boost (tag 3) so players smoothly climb and descend.
             let esc_tag = 3u16;
-            let offsets: &[f64] = if id == 0x0260 { &[-1250.0, 1250.0] } else { &[0.0] };
-            for &x_off in offsets {
+            for &(x_off, x_scale) in escalator_lanes(id) {
                 let xform = |p: [f64; 3]| {
-                    let [sx, sy, sz] = [(p[0] + x_off) * gscale[0], p[1] * gscale[1], p[2] * gscale[2]];
+                    let [sx, sy, sz] = [(p[0] * x_scale + x_off) * gscale[0], p[1] * gscale[1], p[2] * gscale[2]];
                     let (wx, wz) = (rc * sx + rs * sz, -rs * sx + rc * sz);
                     place([gpos[0] + wx, gpos[1] + sy, gpos[2] + wz])
                 };
                 for t in &esc_tris {
                     let tag = match kcl::classify(t.flag) {
-                        Some(kcl::Surface::Wall) => 2,
+                        Some(kcl::Surface::Wall) => 5,
                         Some(_) => esc_tag,
                         None => continue,
                     };
@@ -581,11 +649,94 @@ pub fn collision(args: &[String]) -> Result<()> {
     let raw = phive_writer::build_bphsh(&donor_raw, &tris)?;
     write_maybe_zs(Path::new(out), &raw)?;
     println!(
-        "wrote {out}: {} tris (road={n_road} offroad={n_off} wall={n_wall} boost={n_boost} esc={n_esc} skipped={n_skip}), {} bytes before zstd, start floor y={start_floor_y:?}",
+        "wrote {out}: {} tris (road={n_road} offroad={n_off} wall={n_wall} boost={n_boost} pole={n_pole} in {n_pillars} pillars, esc={n_esc} skipped={n_skip}), {} bytes before zstd, start floor y={start_floor_y:?}",
         tris.len(),
         raw.len()
     );
     Ok(())
+}
+
+/// Retag free-standing pillars and poles (walls whose connected upright faces stay within a
+/// narrow footprint) as tag 4, so a jump into one bounces the kart off with a trick. Returns the
+/// number of triangles and pillars retagged.
+fn tag_pillars(tris: &mut [CollisionTri]) -> (usize, usize) {
+    let groups = pillar_groups(tris, |t| t.tag == 5);
+    for &i in groups.iter().flatten() {
+        tris[i].tag = 4;
+    }
+    (groups.iter().map(Vec::len).sum(), groups.len())
+}
+
+/// Groups of upright `wanted` triangles that share vertices and form a pillar: a footprint at
+/// most 14 m across with faces on more than one side, at least 3 m tall.
+pub fn pillar_groups(tris: &[CollisionTri], wanted: impl Fn(&CollisionTri) -> bool) -> Vec<Vec<usize>> {
+    upright_groups(tris, wanted).into_iter().filter(|(_, [wx, wz, h])| wx.max(*wz) <= PILLAR_WIDTH && wx.min(*wz) > 0.3 && *h >= PILLAR_HEIGHT).map(|(g, _)| g).collect()
+}
+
+const PILLAR_WIDTH: f64 = 14.0;
+const PILLAR_HEIGHT: f64 = 3.0;
+
+/// Upright groups a little too wide to count as pillars, with their size, for tuning.
+pub fn near_pillars(tris: &[CollisionTri], wanted: impl Fn(&CollisionTri) -> bool) -> Vec<(Vec<usize>, [f64; 3])> {
+    upright_groups(tris, wanted).into_iter().filter(|(_, [wx, wz, h])| { let w = wx.max(*wz); w > PILLAR_WIDTH && w <= 25.0 && wx.min(*wz) > 0.3 && *h >= PILLAR_HEIGHT }).collect()
+}
+
+/// Connected groups of upright `wanted` triangles with their x, z and height spans.
+fn upright_groups(tris: &[CollisionTri], wanted: impl Fn(&CollisionTri) -> bool) -> Vec<(Vec<usize>, [f64; 3])> {
+    let upright: Vec<usize> = (0..tris.len())
+        .filter(|&i| {
+            let [a, b, c] = tris[i].v;
+            let (e1, e2) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
+            let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            wanted(&tris[i]) && l > 1e-9 && (n[1] / l).abs() < 0.3
+        })
+        .collect();
+    let mut parent: Vec<usize> = (0..upright.len()).collect();
+    fn find(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut owner: BTreeMap<[i64; 3], usize> = BTreeMap::new();
+    for (k, &i) in upright.iter().enumerate() {
+        for v in tris[i].v {
+            let key = v.map(|x| (x * 100.0).round() as i64);
+            match owner.get(&key) {
+                Some(&o) => {
+                    let (ra, rb) = (find(&mut parent, o), find(&mut parent, k));
+                    parent[ra] = rb;
+                }
+                None => {
+                    owner.insert(key, k);
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for k in 0..upright.len() {
+        let r = find(&mut parent, k);
+        groups.entry(r).or_default().push(upright[k]);
+    }
+    // A lone flat wall panel is narrow too, so callers require both horizontal spans.
+    groups
+        .into_values()
+        .map(|members| {
+            let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+            for &i in &members {
+                for v in tris[i].v {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(v[k]);
+                        hi[k] = hi[k].max(v[k]);
+                    }
+                }
+            }
+            let size = [hi[0] - lo[0], hi[2] - lo[2], hi[1] - lo[1]];
+            (members, size)
+        })
+        .collect()
 }
 
 /// `kmp COURSE.kmp`: section counts, the enemy route's extents and the start point.
@@ -598,6 +749,9 @@ pub fn kmp_report(args: &[String]) -> Result<()> {
             kmp::Section::Count(n) => *n as usize,
         };
         println!("{magic} {n}");
+    }
+    for (i, r) in k.rows("CKPH").iter().enumerate() {
+        println!("CKPH {i}: start {:?} length {:?} prev {:?} next {:?}", r["start"], r["length"], r["prev"], r["next"]);
     }
     let (lo, hi) = kmp::extents(k.rows("ENPT").iter().map(|r| kmp::vec3(r, "pos")));
     println!("ENPT extents min {lo:?} max {hi:?}");
@@ -664,4 +818,23 @@ mod tests {
         assert_eq!(switch_tex_name("sh_road.01", "Alb"), "Stage_CoconutMall_sh_road_01_Alb");
         assert_eq!(switch_tex_name("a b\u{FFFD}", "Msk"), "Stage_CoconutMall_a_b__Msk");
     }
+}
+
+/// Each belt an escalator GOBJ spawns, as (local x offset, x scale). The Wii belt is 1800 units
+/// wide but its lanes in the course are wider, so belts are stretched to meet the side walls:
+/// `0x0260` has two lanes either side of a centre divider, `0x025e` one centred lane.
+fn escalator_lanes(id: u16) -> &'static [(f64, f64)] {
+    if id == 0x0260 { &[(-1330.0, 1.22), (1330.0, 1.22)] } else { &[(0.0, 1.17)] }
+}
+
+/// Widest extent of a UV set in either axis.
+fn uv_span(uvs: &[[f64; 2]]) -> f64 {
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for p in uvs {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    (hi[0] - lo[0]).max(hi[1] - lo[1])
 }

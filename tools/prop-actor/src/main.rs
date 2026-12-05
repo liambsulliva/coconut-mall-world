@@ -582,6 +582,16 @@ fn patch_general_format(a: &Args, mod_root: &Path, sizes: &mut BTreeMap<String, 
         println!("general_format: patched {cg_key} (midday, no weather)");
     }
 
+    // Midday sky highlights clip on the open atrium and parking lot, so let the noon auto exposure
+    // start correcting overexposure sooner (vanilla corrects once 15% of the frame is blown out).
+    let ae_key = "Gyml/WorldEnvParamAutoExposureContextGParam/Noon_Reality.game__WorldEnvParamAutoExposureContextGParam.bgyml";
+    if let Some(data) = files.get(ae_key) {
+        let (mut root, ver) = byml::from_bytes(data)?;
+        root.insert("OverExposureThreshold", Byml::F32(0.10));
+        files.insert(ae_key.to_string(), byml::to_bytes(&root, ver, false)?);
+        println!("general_format: patched {ae_key} (overexposure threshold 0.10)");
+    }
+
     // Point PreloadCourseGParam at our relocated sky coordinates.
     let pre_key = format!("Gyml/PreloadCourseGParam/{course_base}.game__PreloadCourseGParam.bgyml");
     if let Some(data) = files.get(&pre_key) {
@@ -767,6 +777,10 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
     // 3. Parse KMP once (if supplied) for enemy route, full-width CKPT lap loop, item boxes, fountains and cars.
     let mut kmp_enpt_loop: Vec<[f32; 3]> = vec![];
     let mut kmp_ckpt_loop: Vec<[f32; 3]> = vec![];
+    // Every CKPT as a lap gate: position, gate width in metres, and the gates it leads to.
+    let mut lap_gates: Vec<([f32; 3], f32, Vec<usize>)> = vec![];
+    // CKPH groups: first CKPT, length, and the groups that follow.
+    let mut lap_groups: Vec<(usize, usize, Vec<usize>)> = vec![];
     let mut item_boxes: Vec<Vec3> = vec![];
     let mut fountains: Vec<Vec3> = vec![];
     let mut parking_cars: Vec<(Vec3, f32, Option<Vec<Vec3>>)> = vec![];
@@ -806,6 +820,47 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
         // Trace CKPH -> CKPT midpoints for LapPathGraph so both left and right branches stay in bounds.
         let ckpt = parsed.rows("CKPT");
         let ckph = parsed.rows("CKPH");
+        let course_kcl = match fs::read(kp.with_file_name("course.kcl")) {
+            Ok(d) => kcl::parse(&d)?,
+            Err(_) => vec![],
+        };
+        let mut gate_mid: Vec<[f64; 2]> = vec![[0.0; 2]; ckpt.len()];
+        lap_gates = vec![([0.0; 3], 0.0, vec![]); ckpt.len()];
+        for (g, h) in ckph.iter().enumerate() {
+            let (start, len) = (h["start"][0] as usize, h["length"][0] as usize);
+            lap_groups.push((start, len, h["next"].iter().map(|&v| v as usize).filter(|&n| n < ckph.len() && n != g).collect()));
+            for i in start..(start + len).min(ckpt.len()) {
+                let (l, r) = (&ckpt[i]["left"], &ckpt[i]["right"]);
+                let (mx, mz) = ((l[0] + r[0]) * 0.5, (l[1] + r[1]) * 0.5);
+                let p = to_world([mx, origin[1], mz]);
+                let width = ((l[0] - r[0]).hypot(l[1] - r[1]) * convert::SCALE[0]) as f32 + 12.0;
+                let next = if i + 1 < start + len {
+                    vec![i + 1]
+                } else {
+                    h["next"].iter().map(|&v| v as usize).filter(|&n| n < ckph.len() && n != g).map(|n| ckph[n]["start"][0] as usize).collect()
+                };
+                lap_gates[i] = ([p[0], 0.0, p[2]], width, next);
+                gate_mid[i] = [mx, mz];
+            }
+        }
+        // The course crosses over itself, so the enemy-route point nearest a gate in plan can be on
+        // another floor. Walking the gates in route order, each takes the route point that is close
+        // both in plan and in height to the gate before it, then snaps to the floor nearest that.
+        let enpt_wii: Vec<[f64; 3]> = enpt.iter().map(|r| kmp::vec3(r, "pos")).collect();
+        let mut gate_wii_y: Vec<Option<f64>> = vec![None; ckpt.len()];
+        for i in 0..ckpt.len() {
+            let prev_y = if i == 0 {
+                origin[1]
+            } else {
+                (0..ckpt.len()).find(|&j| lap_gates[j].2.contains(&i) && gate_wii_y[j].is_some()).and_then(|j| gate_wii_y[j]).unwrap_or(origin[1])
+            };
+            let [mx, mz] = gate_mid[i];
+            let score = |q: &[f64; 3]| (q[0] - mx).powi(2) + (q[2] - mz).powi(2) + (2.0 * (q[1] - prev_y)).powi(2);
+            let route_y = enpt_wii.iter().min_by(|a_, b_| score(a_).total_cmp(&score(b_))).map_or(prev_y, |q| q[1]);
+            let y = kcl::floor_at(&course_kcl, mx, mz, route_y, 150.0).unwrap_or(route_y);
+            gate_wii_y[i] = Some(y);
+            lap_gates[i].0[1] = to_world([mx, y, mz])[1];
+        }
         if !ckpt.is_empty() && !ckph.is_empty() {
             let mut visited = BTreeSet::new();
             let mut group = 0usize;
@@ -836,12 +891,21 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
                 }
             }
         }
+        // Item boxes sit on the course floor: KMP heights are only roughly at ground level, and the
+        // box model is centred on its origin, so it is lifted by its half height plus a gap.
         // Standard MKWii item box GOBJ id is 101 (0x0065); fountains are 0x000b; parking-lot cars are 0x00cc, 0x00e7, 0x00e8.
         for row in parsed.rows("GOBJ") {
             let id = row["id"][0] as u16;
             if id == 101 {
-                let p = to_world(kmp::vec3(row, "pos"));
-                item_boxes.push(Vec3::new(p[0], p[1] + 0.6, p[2]));
+                // Boxes the Wii hangs in the air (over ramps) keep their height; only boxes that
+                // would sink into the floor are lifted clear of it.
+                let q = kmp::vec3(row, "pos");
+                let p = to_world(q);
+                let mut y = p[1] + 0.95;
+                if let Some(f) = kcl::floor_at(&course_kcl, q[0], q[2], q[1], 400.0) {
+                    y = y.max(to_world([q[0], f, q[2]])[1] + 1.4);
+                }
+                item_boxes.push(Vec3::new(p[0], y, p[2]));
             } else if id == 0x000B {
                 let p = to_world(kmp::vec3(row, "pos"));
                 fountains.push(Vec3::new(p[0], p[1], p[2]));
@@ -902,6 +966,7 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
 
     let mut car_rail_starts: Vec<u64> = vec![];
     let mut guide_idx = 0usize;
+    let mut lap_branches = vec![];
     for r in &mut kept_rails {
         let rname = r.str_or("Name", "").to_string();
         if rname == "GuideGraphRail" {
@@ -942,6 +1007,22 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
             continue;
         }
         let is_lap = rname == "LapPathGraph";
+        if is_lap && !lap_gates.is_empty() && std::env::var_os("MKW_EXPERIMENTAL_LAP_BRANCHES").is_some() {
+            for p in r.array("Points") {
+                if let Some(h) = p.u64_of("Hash") {
+                    document.deleted.insert(h);
+                }
+            }
+            let mut rails = build_lap_rails(r, &lap_gates, &lap_groups);
+            for p in rails.iter().flat_map(|x| x.array("Points")) {
+                if let Some(h) = p.u64_of("Hash") {
+                    document.deleted.remove(&h);
+                }
+            }
+            *r = rails.remove(0);
+            lap_branches.extend(rails);
+            continue;
+        }
         let pts = r.array_mut("Points");
         let n = pts.len();
         let src_loop = if is_lap && !kmp_ckpt_loop.is_empty() {
@@ -987,6 +1068,7 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
             }
         }
     }
+    kept_rails.extend(lap_branches);
     document.root.insert("Rails", Byml::Array(kept_rails));
 
     // 5. Place Coconut Mall's KMP item boxes and live fountain water effects.
@@ -1020,7 +1102,8 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
             let (rx, rz) = rot_y(x, z);
             Vec3::new(a.at.x + rx, a.at.y + y, a.at.z + rz)
         };
-        let mut pad_tris: Vec<(Vec3, Vec3)> = vec![];
+        // Each pad as its triangles' vertices plus summed normal, clustering triangles within 8 m.
+        let mut pads: Vec<(Vec<Vec3>, Vec3)> = vec![];
         for m in &br.models {
             for d in &m.draws {
                 if m.materials[d.mat_id as usize].name != "ef_dushBoard" {
@@ -1028,28 +1111,28 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
                 }
                 let obj = &m.objects[d.obj_id as usize];
                 for tri in obj.indices.chunks_exact(3) {
-                    let p0 = to_world(obj.positions[tri[0] as usize]);
-                    let p1 = to_world(obj.positions[tri[1] as usize]);
-                    let p2 = to_world(obj.positions[tri[2] as usize]);
-                    let c = (p0 + p1 + p2) / 3.0;
-                    let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
-                    pad_tris.push((c, if n.y < 0.0 { -n } else { n }));
+                    let p = [0, 1, 2].map(|k| to_world(obj.positions[tri[k] as usize]));
+                    let c = (p[0] + p[1] + p[2]) / 3.0;
+                    let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+                    let n = if n.y < 0.0 { -n } else { n };
+                    let near = pads.iter_mut().find(|(v, _)| (v.iter().copied().sum::<Vec3>() / v.len() as f32).distance(c) < 8.0);
+                    match near {
+                        Some(pad) => {
+                            pad.0.extend(p);
+                            pad.1 += n;
+                        }
+                        None => pads.push((p.to_vec(), n)),
+                    }
                 }
             }
         }
-        // Cluster triangles within 8 m into distinct boost pads.
-        let mut clusters: Vec<(Vec3, Vec3, usize)> = vec![];
-        for (c, n) in pad_tris {
-            if let Some(cl) = clusters.iter_mut().find(|(cc, _, cnt)| (*cc / *cnt as f32).distance(c) < 8.0) {
-                cl.0 += c;
-                cl.1 += n;
-                cl.2 += 1;
-            } else {
-                clusters.push((c, n, 1));
-            }
-        }
-        for (sum_c, sum_n, cnt) in clusters {
-            let center = sum_c / cnt as f32;
+        // `CmnObj_DashBoard000_C` is 10.12 m wide and 4.7 m long with its origin at the back
+        // edge (z from -0.1 to 4.6), so it is anchored at the pad's back edge and scaled to the
+        // pad's footprint along the driving direction.
+        const PANEL_WIDTH: f32 = 10.12;
+        const PANEL_LENGTH: f32 = 4.7;
+        for (verts, sum_n) in pads {
+            let center = verts.iter().copied().sum::<Vec3>() / verts.len() as f32;
             let up = sum_n.normalize_or_zero();
             // Align forward yaw with the nearest ENPT driving direction.
             let mut pad_yaw = target_yaw;
@@ -1066,14 +1149,20 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
                 let dir = p1 - p0;
                 pad_yaw = dir.x.atan2(dir.z);
             }
+            let flat_fwd = Vec3::new(pad_yaw.sin(), 0.0, pad_yaw.cos());
             // Pitch along the pad's slope normal so sloped ramps sit flush.
-            let fwd = Vec3::new(pad_yaw.sin(), 0.0, pad_yaw.cos());
-            let pitch = (fwd.dot(up)).asin().clamp(-0.6, 0.6);
-            if let Some(h) = document.add_actor(catalog, "CmnObj_DashBoard000_C_00", center, pad_yaw) {
+            let pitch = flat_fwd.dot(up).asin().clamp(-0.6, 0.6);
+            let fwd = (flat_fwd - up * flat_fwd.dot(up)).normalize_or_zero();
+            let right = up.cross(fwd).normalize_or_zero();
+            let span = |axis: Vec3| verts.iter().map(|v| (*v - center).dot(axis)).fold((f32::MAX, f32::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
+            let ((s0, s1), (t0, t1)) = (span(right), span(fwd));
+            let origin = center + right * ((s0 + s1) / 2.0) + fwd * t0;
+            if let Some(h) = document.add_actor(catalog, "CmnObj_DashBoard000_C_00", origin, pad_yaw) {
                 if let Some(slot) = document.actors_mut().iter_mut().find(|x| x.u64_of("Hash") == Some(h)) {
-                    slot.insert("Translate", Byml::floats(&[center.x, center.y + 0.03, center.z]));
+                    slot.insert("Translate", Byml::floats(&[origin.x, origin.y + 0.02, origin.z]));
                     slot.insert("Rotate", Byml::floats(&[pitch, pad_yaw, 0.0]));
-                    slot.insert("Scale", Byml::floats(&[1.4, 1.0, 1.4]));
+                    slot.insert("Scale", Byml::floats(&[(s1 - s0) / PANEL_WIDTH, 1.0, (t1 - t0) / PANEL_LENGTH]));
+                    println!("dash panel at ({:.1}, {:.1}, {:.1}): {:.1} x {:.1} m, pitch {:.2}", origin.x, origin.y, origin.z, s1 - s0, t1 - t0, pitch);
                     placed_dash += 1;
                 }
             }
@@ -1151,4 +1240,90 @@ fn write_sizes(a: &Args, mod_root: &Path, sizes: &BTreeMap<String, (usize, Optio
     fs::write(&mod_table, compress(&rst.to_bytes())?)?;
     println!("size table: {} entries set", sizes.len());
     Ok(())
+}
+
+/// Rebuild `LapPathGraph` from the Wii checkpoints: one node per CKPT, gates as wide as each
+/// checkpoint line, the main loop (following each group's first successor from group 0) in
+/// `template`'s rail and every other CKPH group as a branch rail. Points connect in order, and
+/// explicit links join a branch to the main loop and close the loop. The first node keeps the
+/// template's start node hash.
+fn build_lap_rails(template: &Byml, gates: &[([f32; 3], f32, Vec<usize>)], groups: &[(usize, usize, Vec<usize>)]) -> Vec<Byml> {
+    let tpl_pts = template.array("Points");
+    let Some(tpl_pt) = tpl_pts.first().cloned() else { return vec![template.clone()] };
+    let rail_hash = template.u64_of("Hash").unwrap_or(0);
+    let mut chain = vec![];
+    let mut g = 0usize;
+    while g < groups.len() && !chain.contains(&g) {
+        chain.push(g);
+        match groups[g].2.first() {
+            Some(&n) if n != 0 => g = n,
+            _ => break,
+        }
+    }
+    // (rail number, node index) for every CKPT; rail 0 is the main loop.
+    let mut rails: Vec<Vec<usize>> = vec![chain.iter().flat_map(|&g| groups[g].0..groups[g].0 + groups[g].1).collect()];
+    for (gi, grp) in groups.iter().enumerate() {
+        if !chain.contains(&gi) {
+            rails.push((grp.0..grp.0 + grp.1).collect());
+        }
+    }
+    let node_hash = |i: usize| if i == 0 { tpl_pt.u64_of("Hash").unwrap_or(0) } else { 0x00C0_C0A0_0000_0000 | i as u64 };
+    let rail_hash_of = |r: usize| if r == 0 { rail_hash } else { 0x00C0_C0A1_0000_0000 | r as u64 };
+    let uuid = |h: u64| format!("c0c0a000-0000-4000-8000-{:012x}", h & 0xFFFF_FFFF_FFFF);
+    let place: BTreeMap<usize, (usize, usize)> = rails.iter().enumerate().flat_map(|(r, ids)| ids.iter().enumerate().map(move |(k, &i)| (i, (r, k)))).collect();
+    let link_tpl = {
+        let mut l = Byml::map();
+        l.insert("Gyaml", Byml::Str("Work/Gyml/LinkDefGParam/BasicSignal.gear__LinkDefGParam.gyml".into()));
+        l.insert("Name", Byml::Str("BasicSignal".into()));
+        l
+    };
+    rails
+        .iter()
+        .enumerate()
+        .map(|(r, ids)| {
+            let points: Vec<Byml> = ids
+                .iter()
+                .enumerate()
+                .map(|(k, &i)| {
+                    let (pos, width, next) = &gates[i];
+                    let mut p = tpl_pt.clone();
+                    if i != 0 {
+                        p.remove("Dynamic");
+                    }
+                    p.remove("Links");
+                    p.insert("Hash", Byml::U64(node_hash(i)));
+                    p.insert("InstanceId", Byml::Str(uuid(node_hash(i))));
+                    p.insert("Parent", Byml::U64(rail_hash_of(r)));
+                    let ahead = next.first().map_or(*pos, |&n| gates[n].0);
+                    let yaw = (ahead[0] - pos[0]).atan2(ahead[2] - pos[2]);
+                    p.insert("Translation", Byml::floats(pos));
+                    p.insert("Rotate", Byml::floats(&[0.0, yaw, 0.0]));
+                    p.insert("RectSize", Byml::floats(&[*width, 38.4]));
+                    p.insert("RectOffset", Byml::floats(&[0.0, 10.0]));
+                    // A node links to every successor that isn't simply the next node in its rail.
+                    let links: Vec<Byml> = next
+                        .iter()
+                        .filter(|&&n| place.get(&n) != Some(&(r, k + 1)))
+                        .map(|&n| {
+                            let mut l = link_tpl.clone();
+                            l.insert("Dst", Byml::U64(node_hash(n)));
+                            l.insert("Src", Byml::U64(node_hash(i)));
+                            l
+                        })
+                        .collect();
+                    if !links.is_empty() {
+                        p.insert("Links", Byml::Array(links));
+                    }
+                    p
+                })
+                .collect();
+            let mut rail = template.clone();
+            rail.insert("Hash", Byml::U64(rail_hash_of(r)));
+            if r != 0 {
+                rail.insert("InstanceId", Byml::Str(uuid(rail_hash_of(r))));
+            }
+            rail.insert("Points", Byml::Array(points));
+            rail
+        })
+        .collect()
 }

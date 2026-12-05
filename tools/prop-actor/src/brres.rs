@@ -503,6 +503,8 @@ fn object(d: &[u8], off: usize, verts: &[Vec<Vec<f64>>], norms: &[Vec<Vec<f64>>]
 pub struct Model {
     pub name: String,
     pub materials: Vec<Material>,
+    /// Offset of each material in the file, parallel to `materials`.
+    pub material_offsets: Vec<usize>,
     pub objects: Vec<Object>,
     pub draws: Vec<Draw>,
 }
@@ -552,7 +554,8 @@ pub fn load(d: &[u8]) -> Result<Brres> {
         let verts = arrays(2, 2, 3)?;
         let norms = arrays(3, 3, 9)?;
         let uvs = arrays(5, 1, 2)?;
-        let materials = sec(8)?.into_iter().map(|(_, o)| material(d, o)).collect::<Result<_>>()?;
+        let material_offsets: Vec<usize> = sec(8)?.into_iter().map(|(_, o)| o).collect();
+        let materials = material_offsets.iter().map(|&o| material(d, o)).collect::<Result<_>>()?;
         let objects = sec(10)?.into_iter().map(|(_, o)| object(d, o, &verts, &norms, &uvs)).collect::<Result<_>>()?;
         let defs: BTreeMap<_, _> = sec(0)?.into_iter().collect();
         let mut draws = vec![];
@@ -561,7 +564,7 @@ pub fn load(d: &[u8]) -> Result<Brres> {
                 draws.extend(draw_list(d, o, xlu)?);
             }
         }
-        out.models.push(Model { name, materials, objects, draws });
+        out.models.push(Model { name, materials, material_offsets, objects, draws });
     }
     Ok(out)
 }

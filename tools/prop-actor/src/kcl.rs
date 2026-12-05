@@ -146,6 +146,52 @@ pub fn parse(d: &[u8]) -> Result<Vec<Triangle>> {
     Ok(tris)
 }
 
+/// Height where a vertical line at (x, z) crosses any of `tris`, whatever their facing or flag.
+pub fn floor_at_any(tris: &[Triangle], x: f64, z: f64) -> Option<f64> {
+    tris.iter().find_map(|t| {
+        let [a, b, c] = t.v;
+        let d = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
+        if d.abs() < 1e-9 {
+            return None;
+        }
+        let w0 = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / d;
+        let w1 = ((c[2] - a[2]) * (x - c[0]) + (a[0] - c[0]) * (z - c[2])) / d;
+        let w2 = 1.0 - w0 - w1;
+        (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0).then(|| w0 * a[1] + w1 * b[1] + w2 * c[1])
+    })
+}
+
+/// Height of the solid floor at (x, z) closest to `y_hint`, searching `reach` units up and down.
+pub fn floor_at(tris: &[Triangle], x: f64, z: f64, y_hint: f64, reach: f64) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for t in tris {
+        if !matches!(classify(t.flag), Some(Surface::Road | Surface::OffRoad | Surface::Boost)) {
+            continue;
+        }
+        let [a, b, c] = t.v;
+        let n = cross(sub(b, a), sub(c, a));
+        if n[1] <= 0.5 * dot(n, n).sqrt() {
+            continue;
+        }
+        // Barycentric weights in the XZ plane.
+        let d = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
+        if d.abs() < 1e-9 {
+            continue;
+        }
+        let w0 = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / d;
+        let w1 = ((c[2] - a[2]) * (x - c[0]) + (a[0] - c[0]) * (z - c[2])) / d;
+        let w2 = 1.0 - w0 - w1;
+        if w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6 {
+            continue;
+        }
+        let y = w0 * a[1] + w1 * b[1] + w2 * c[1];
+        if (y - y_hint).abs() <= reach && best.is_none_or(|cur| (y - y_hint).abs() < (cur - y_hint).abs()) {
+            best = Some(y);
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -23,7 +23,7 @@ const AABB8_MAX: i32 = 251;
 #[derive(Clone, Copy, Debug)]
 pub struct CollisionTri {
     pub v: [[f64; 3]; 3],
-    /// Material index in Phive `sec[1]` / `sec[2]` (donor: 0 = road, 1 = off-road, 2 = wall).
+    /// Material index in Phive `sec[1]` / `sec[2]`: 0 = road, 1 = off-road, 2 = unridable wall, 3 = boost, 4 = pole, 5 = ridable wall.
     pub tag: u16,
 }
 
@@ -422,6 +422,17 @@ pub fn build_bphsh(donor_bphsh: &[u8], tris: &[CollisionTri]) -> Result<Vec<u8>>
         phive.sections[2].extend_from_slice(&[
             0xFF, 0xFF, 0xFF, 0x1F, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x07, 0x00, 0x00, 0x00, 0x00,
         ]);
+    }
+    // Tag 4 is type 0x1e, the pole material that shipped light poles, goal poles and pillars use,
+    // which bounces a kart off with a trick. Tag 5 is type 0x0a, the shipped wall a kart can ride
+    // along after a jump; the donor's type 0x1c wall (tag 2) can't be ridden, so invisible walls
+    // keep it.
+    if phive.sections[1].len() == 64 && phive.sections[2].len() == 64 {
+        let row = |s: &str| (0..16).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect::<Vec<u8>>();
+        phive.sections[1].extend(row("1e000000050000000000000000000000"));
+        phive.sections[2].extend(row("fefff71f00000000ffffffffffffffff"));
+        phive.sections[1].extend(row("0a000000050000000000000000000000"));
+        phive.sections[2].extend(row("ffffffffffffffffffffffffffffffff"));
     }
     let mut tag = Tagfile::parse(&phive.sections[0])?;
 

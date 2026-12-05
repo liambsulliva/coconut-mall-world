@@ -592,7 +592,7 @@ pub fn inspect_mall_details(wii_dir: &Path, romfs: &Path) -> Result<()> {
     println!("=== KMP GOBJs (escalators, cars, fountains, specials) ===");
     for (i, r) in kmp.rows("GOBJ").iter().enumerate() {
         let id = r["id"][0] as u16;
-        if matches!(id, 0x0003 | 0x000a | 0x000b | 0x006f | 0x00cc | 0x00e7 | 0x00e8 | 0x0160 | 0x0185 | 0x025e | 0x0260) {
+        if matches!(id, 0x0003 | 0x000a | 0x000b | 0x006f | 0x00cc | 0x00e7 | 0x00e8 | 0x0145 | 0x0146 | 0x0160 | 0x0165 | 0x0181 | 0x0185 | 0x025e | 0x0260) {
             let p = to_local(crate::kmp::vec3(r, "pos"));
             let rot = crate::kmp::vec3(r, "rot");
             let sc = crate::kmp::vec3(r, "scale");
@@ -849,6 +849,36 @@ pub fn inspect_pixels(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `inspect wii-mats BRRES`: each material's draw list, alpha test and textures (with alpha).
+fn inspect_wii_materials(path: &Path) -> Result<()> {
+    let raw = fs::read(path)?;
+    let br = crate::brres::load(&raw)?;
+    let alpha: std::collections::BTreeMap<String, bool> = crate::brres::load_textures(&raw)?.into_iter().map(|(n, t)| (n, t.has_alpha)).collect();
+    for m in &br.models {
+        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+        for o in &m.objects {
+            for p in &o.positions {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+        }
+        println!("model {} objects={} min {lo:.0?} max {hi:.0?}", m.name, m.objects.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for d in &m.draws {
+            let mat = &m.materials[d.mat_id as usize];
+            if !seen.insert((d.mat_id, d.xlu)) {
+                continue;
+            }
+            let tris: usize = m.draws.iter().filter(|x| x.mat_id == d.mat_id).map(|x| m.objects[x.obj_id as usize].indices.len() / 3).sum();
+            let tex: Vec<String> = mat.textures.iter().map(|t| format!("{t}{}", if alpha.get(t) == Some(&true) { "(a)" } else { "" })).collect();
+            println!("{:<14} {} cutout={} tris={tris:<5} {:?}", mat.name, if d.xlu { "XLU" } else { "opa" }, mat.cutout, tex);
+        }
+    }
+    Ok(())
+}
+
 /// `inspect donors ROMFS OPAQUE CUTOUT`: shipped models with a material for each comma-separated
 /// sampler list, since every material of a converted model must come from one donor model.
 fn inspect_donors(romfs: &Path, opaque: &str, cutout: &str) -> Result<()> {
@@ -879,6 +909,434 @@ pub fn inspect(args: &[String]) -> Result<()> {
         if cmd == "pixels" {
             for p in rest {
                 inspect_pixels(Path::new(p))?;
+            }
+            return Ok(());
+        }
+    }
+    if let [cmd, dir, rail] = args {
+        if cmd == "rail-links" {
+            // For every race file: the named rail's point count and each explicit link as
+            // `from -> to` point indices, to learn how branches are written.
+            let mut paths: Vec<PathBuf> = fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            paths.sort();
+            for p in paths {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                if !name.starts_with("Race_") || !name.ends_with(".bcett.byml.zs") {
+                    continue;
+                }
+                let Ok(raw) = read_file(&p) else { continue };
+                let Ok((root, _)) = mkwtrack::byml::from_bytes(&raw) else { continue };
+                for r in root.array("Rails").iter().filter(|r| r.str_or("Name", "") == rail) {
+                    let pts = r.array("Points");
+                    let index: std::collections::BTreeMap<u64, usize> = pts.iter().enumerate().filter_map(|(i, p)| p.u64_of("Hash").map(|h| (h, i))).collect();
+                    let links: Vec<String> = pts
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(i, p)| p.array("Links").iter().map(move |l| (i, l.u64_of("Dst"))).collect::<Vec<_>>())
+                        .map(|(i, d)| format!("{i}->{}", d.and_then(|d| index.get(&d)).map_or("?".into(), |j| j.to_string())))
+                        .collect();
+                    if links.len() > 1 {
+                        println!("{name}: {} points, links {}", pts.len(), links.join(" "));
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+    if let [cmd, file, rail] = args {
+        if cmd == "rail" {
+            // One rail of a race file as JSON: point count and its first two points.
+            let (root, _) = mkwtrack::byml::from_bytes(&read_file(Path::new(file))?)?;
+            for r in root.array("Rails") {
+                if r.str_or("Name", "") == rail {
+                    let pts = r.array("Points");
+                    println!("{rail}: {} points", pts.len());
+                    let mut bare = r.clone();
+                    bare.insert("Points", mkwtrack::byml::Byml::Array(vec![]));
+                    println!("rail: {}", serde_json::to_string(&mkwtrack::typedjson::to_json(&bare))?.chars().take(1500).collect::<String>());
+                    for (i, p) in pts.iter().enumerate().filter(|(i, p)| *i < 2 || p.get("Links").is_some()).take(6) {
+                        print!("[{i}] ");
+                        println!("{}", serde_json::to_string(&mkwtrack::typedjson::to_json(p))?);
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+    if let [cmd, dir, filter @ ..] = args {
+        if cmd == "phive-mats" {
+            let filter = filter.first().map(String::as_str);
+            // Every distinct (section 1, section 2) material row across shipped mesh shapes,
+            // with how many files use it and a few of their names.
+            let mut rows: std::collections::BTreeMap<(String, String), Vec<String>> = Default::default();
+            let mut paths: Vec<PathBuf> = fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            paths.sort();
+            for p in paths {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                if !name.ends_with(".bphsh.zs") {
+                    continue;
+                }
+                let Ok(raw) = read_file(&p) else { continue };
+                let Ok(ph) = mkwtrack::phive::Phive::parse(&raw) else { continue };
+                if ph.sections.len() < 3 {
+                    continue;
+                }
+                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                for (a, b) in ph.sections[1].chunks(16).zip(ph.sections[2].chunks(16)) {
+                    if let Some(f) = filter {
+                        if name.contains(f) {
+                            println!("{name}: {} {}", hex(a), hex(b));
+                        }
+                    }
+                    rows.entry((hex(a), hex(b))).or_default().push(name.split('.').next().unwrap_or("").to_string());
+                }
+            }
+            for ((a, b), names) in rows {
+                let mut uniq = names.clone();
+                uniq.dedup();
+                println!("{a} {b} {:>5} {}", names.len(), uniq.iter().take(6).cloned().collect::<Vec<_>>().join(","));
+            }
+            return Ok(());
+        }
+    }
+    if let [cmd, file] = args {
+        if cmd == "wii-mats" {
+            return inspect_wii_materials(Path::new(file));
+        }
+        if cmd == "gobj-raw" {
+            let k = crate::kmp::parse(&fs::read(file)?)?;
+            for r in k.rows("GOBJ") {
+                println!("id {:#06x} pos {:.0?} rot {:.0?}", r["id"][0] as u16, crate::kmp::vec3(r, "pos"), crate::kmp::vec3(r, "rot"));
+            }
+            return Ok(());
+        }
+        if cmd == "kcl-flags" {
+            let mut counts = std::collections::BTreeMap::new();
+            for t in crate::kcl::parse(&fs::read(file)?)? {
+                *counts.entry(t.flag).or_insert(0usize) += 1;
+            }
+            for (f, n) in counts {
+                println!("{f:#06x} (type {:#04x}) {n:>6} -> {:?}", f & 0x1f, crate::kcl::classify(f));
+            }
+            return Ok(());
+        }
+        if cmd == "kcl-pillars" {
+            // Pillar-shaped groups per KCL type (in Wii units, so the 8 m test is scaled up).
+            let s = 1.0 / crate::convert::SCALE[0];
+            let tris: Vec<crate::phive_writer::CollisionTri> = crate::kcl::parse(&fs::read(file)?)?
+                .iter()
+                .map(|t| crate::phive_writer::CollisionTri { v: t.v.map(|p| p.map(|x| x / s)), tag: t.flag & 0x1f })
+                .collect();
+            let types: std::collections::BTreeSet<u16> = tris.iter().map(|t| t.tag).collect();
+            for ty in types {
+                for g in crate::convert::near_pillars(&tris, |t| t.tag == ty) {
+                    let c = [0, 1, 2].map(|k| g.0.iter().map(|&i| tris[i].v.iter().map(|v| v[k]).sum::<f64>()).sum::<f64>() / (3 * g.0.len()) as f64 * s);
+                    println!("near type {ty:#04x} {:>3} tris at {c:.0?} size {:.1?} m", g.0.len(), g.1);
+                }
+                for g in crate::convert::pillar_groups(&tris, |t| t.tag == ty) {
+                    let c = [0, 1, 2].map(|k| g.iter().map(|&i| tris[i].v.iter().map(|v| v[k]).sum::<f64>()).sum::<f64>() / (3 * g.len()) as f64 * s);
+                    println!("type {ty:#04x} {:>3} tris at {c:.0?} -> {:?}", g.len(), crate::kcl::classify(ty));
+                }
+            }
+            return Ok(());
+        }
+        if cmd == "kcl-tris" {
+            for t in crate::kcl::parse(&fs::read(file)?)? {
+                let n = {
+                    let (a, b) = ([0, 1, 2].map(|k| t.v[1][k] - t.v[0][k]), [0, 1, 2].map(|k| t.v[2][k] - t.v[0][k]));
+                    let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+                    let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt().max(1e-9);
+                    c.map(|v| v / l)
+                };
+                println!("flag {:#06x} n [{:.2} {:.2} {:.2}] {:.0?}", t.flag, n[0], n[1], n[2], t.v);
+            }
+            return Ok(());
+        }
+    }
+    if let [cmd, file, z, x0, x1, axis @ ..] = args {
+        if cmd == "kcl-scan" {
+            let swap = axis.first().is_some_and(|a| a == "z");
+            // Floor heights across x at one z, to find openings left for objects.
+            let tris = crate::kcl::parse(&fs::read(file)?)?;
+            let (fixed, t0, t1): (f64, f64, f64) = (z.parse()?, x0.parse()?, x1.parse()?);
+            let mut t = t0;
+            while t <= t1 {
+                let (x, z) = if swap { (fixed, t) } else { (t, fixed) };
+                let mut hits = vec![];
+                for tri in &tris {
+                    let [a, b, c] = tri.v;
+                    let d = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
+                    if d.abs() < 1e-9 {
+                        continue;
+                    }
+                    let l1 = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / d;
+                    let l2 = ((c[2] - a[2]) * (x - c[0]) + (a[0] - c[0]) * (z - c[2])) / d;
+                    let l3 = 1.0 - l1 - l2;
+                    if l1 >= 0.0 && l2 >= 0.0 && l3 >= 0.0 {
+                        hits.push(format!("{:.0}/{:#x}", l1 * a[1] + l2 * b[1] + l3 * c[1], tri.flag & 0x1f));
+                    }
+                }
+                println!("{t:>7.0}: {}", hits.join(" "));
+                t += 150.0;
+            }
+            return Ok(());
+        }
+    }
+    if let [cmd, brres, want, set, out] = args {
+        if cmd == "wii-paint" {
+            // Top-down render of one material's triangles, texture sampled through uv0 or uv1
+            // and alpha-blended over grey, to check which UV set lays a decal out sensibly.
+            let raw = fs::read(brres)?;
+            let br = crate::brres::load(&raw)?;
+            let texs = crate::brres::load_textures(&raw)?;
+            let mut tris = vec![];
+            for m in &br.models {
+                for d in &m.draws {
+                    let (mat, o) = (&m.materials[d.mat_id as usize], &m.objects[d.obj_id as usize]);
+                    if mat.name != *want {
+                        continue;
+                    }
+                    let tex = mat.textures.iter().find(|t| !t.contains("shadow")).and_then(|t| texs.get(t)).ok_or("no texture")?;
+                    let uv = if set == "1" { &o.uv1 } else { &o.uvs };
+                    for t in o.indices.chunks_exact(3) {
+                        tris.push((t.iter().map(|&i| (o.positions[i as usize], uv[i as usize])).collect::<Vec<_>>(), tex));
+                    }
+                }
+            }
+            let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+            for (v, _) in &tris {
+                for (p, _) in v {
+                    for (k, a) in [0, 2].into_iter().enumerate() {
+                        lo[k] = lo[k].min(p[a]);
+                        hi[k] = hi[k].max(p[a]);
+                    }
+                }
+            }
+            let n = 1600usize;
+            let cell = (hi[0] - lo[0]).max(hi[1] - lo[1]) / n as f64;
+            let mut img = vec![90u8; n * n * 4];
+            for (v, tex) in &tris {
+                let [a, b, c] = [&v[0], &v[1], &v[2]];
+                let d = (b.0[2] - c.0[2]) * (a.0[0] - c.0[0]) + (c.0[0] - b.0[0]) * (a.0[2] - c.0[2]);
+                if d.abs() < 1e-9 {
+                    continue;
+                }
+                let bx = |k: usize| [a.0[k], b.0[k], c.0[k]];
+                let (xs, zs) = (bx(0), bx(2));
+                let px = |x: f64| ((x - lo[0]) / cell) as usize;
+                let pz = |z: f64| ((z - lo[1]) / cell) as usize;
+                for iz in pz(zs.iter().cloned().fold(f64::MAX, f64::min))..=pz(zs.iter().cloned().fold(f64::MIN, f64::max)).min(n - 1) {
+                    for ix in px(xs.iter().cloned().fold(f64::MAX, f64::min))..=px(xs.iter().cloned().fold(f64::MIN, f64::max)).min(n - 1) {
+                        let (x, z) = (lo[0] + (ix as f64 + 0.5) * cell, lo[1] + (iz as f64 + 0.5) * cell);
+                        let w0 = ((b.0[2] - c.0[2]) * (x - c.0[0]) + (c.0[0] - b.0[0]) * (z - c.0[2])) / d;
+                        let w1 = ((c.0[2] - a.0[2]) * (x - c.0[0]) + (a.0[0] - c.0[0]) * (z - c.0[2])) / d;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                            continue;
+                        }
+                        let u = w0 * a.1[0] + w1 * b.1[0] + w2 * c.1[0];
+                        let vv = w0 * a.1[1] + w1 * b.1[1] + w2 * c.1[1];
+                        let tx = ((u.rem_euclid(1.0)) * tex.width as f64) as usize % tex.width as usize;
+                        let ty = ((vv.rem_euclid(1.0)) * tex.height as f64) as usize % tex.height as usize;
+                        let s = &tex.rgba[(ty * tex.width as usize + tx) * 4..][..4];
+                        let o = (iz * n + ix) * 4;
+                        let al = s[3] as u32;
+                        for k in 0..3 {
+                            img[o + k] = ((s[k] as u32 * al + img[o + k] as u32 * (255 - al)) / 255) as u8;
+                        }
+                        img[o + 3] = 255;
+                    }
+                }
+            }
+            for i in 0..n * n {
+                img[i * 4 + 3] = 255;
+            }
+            let mut enc = png::Encoder::new(fs::File::create(out)?, n as u32, n as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()?.write_image_data(&img)?;
+            println!("{} tris, x {:.0}..{:.0} z {:.0}..{:.0}", tris.len(), lo[0], hi[0], lo[1], hi[1]);
+            return Ok(());
+        }
+    }
+    if let [cmd, brres, x, z] = args {
+        if cmd == "wii-at" {
+            // Every model triangle above or below one point: material, object and height.
+            let (x, z): (f64, f64) = (x.parse()?, z.parse()?);
+            let br = crate::brres::load(&fs::read(brres)?)?;
+            for m in &br.models {
+                for d in &m.draws {
+                    let (mat, o) = (&m.materials[d.mat_id as usize], &m.objects[d.obj_id as usize]);
+                    for t in o.indices.chunks_exact(3) {
+                        let v = [0, 1, 2].map(|k| o.positions[t[k] as usize]);
+                        if let Some(y) = crate::kcl::floor_at_any(&[crate::kcl::Triangle { v, flag: 0 }], x, z) {
+                            println!("{:<14} {:<12} y {y:.0}", mat.name, o.name);
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+    if let [cmd, brres, kcl, out] = args {
+        if cmd == "roof-map" {
+            // Top-down map, 250 units a pixel: floor with model geometry overhead is grey, open
+            // floor is red, and floor under glass is blue. Holes in a roof show as red inside grey.
+            let br = crate::brres::load(&fs::read(brres)?)?;
+            let tris = crate::kcl::parse(&fs::read(kcl)?)?;
+            let (x0, z0, cell, w, h) = (-80000.0f64, -80000.0f64, 250.0f64, 640usize, 640usize);
+            let mut floor = vec![f64::NAN; w * h];
+            for t in &tris {
+                if !matches!(crate::kcl::classify(t.flag), Some(crate::kcl::Surface::Road | crate::kcl::Surface::OffRoad | crate::kcl::Surface::Boost)) {
+                    continue;
+                }
+                let lo = [0, 2].map(|k| t.v.iter().map(|v| v[k]).fold(f64::MAX, f64::min));
+                let hi = [0, 2].map(|k| t.v.iter().map(|v| v[k]).fold(f64::MIN, f64::max));
+                let (cx0, cx1) = (((lo[0] - x0) / cell).floor().max(0.0) as usize, (((hi[0] - x0) / cell).ceil() as usize).min(w - 1));
+                let (cz0, cz1) = (((lo[1] - z0) / cell).floor().max(0.0) as usize, (((hi[1] - z0) / cell).ceil() as usize).min(h - 1));
+                for cz in cz0..=cz1 {
+                    for cx in cx0..=cx1 {
+                        let (x, z) = (x0 + (cx as f64 + 0.5) * cell, z0 + (cz as f64 + 0.5) * cell);
+                        if let Some(y) = crate::kcl::floor_at(std::slice::from_ref(t), x, z, 0.0, 1e9) {
+                            let f = &mut floor[cz * w + cx];
+                            if f.is_nan() || y < *f {
+                                *f = y;
+                            }
+                        }
+                    }
+                }
+            }
+            // 0 = nothing overhead, 1 = opaque cover, 2 = glass only.
+            let mut cover = vec![0u8; w * h];
+            for m in &br.models {
+                for d in &m.draws {
+                    let (mat, o) = (&m.materials[d.mat_id as usize], &m.objects[d.obj_id as usize]);
+                    if matches!(mat.name.as_str(), "spot_m" | "ef_dushBoard" | "water_m" | "ef_sea") {
+                        continue;
+                    }
+                    let glass = mat.name == "glass_m";
+                    for t in o.indices.chunks_exact(3) {
+                        let v = [0, 1, 2].map(|k| o.positions[t[k] as usize]);
+                        let lo = [0, 2].map(|k| v.iter().map(|p| p[k]).fold(f64::MAX, f64::min));
+                        let hi = [0, 2].map(|k| v.iter().map(|p| p[k]).fold(f64::MIN, f64::max));
+                        let miny = v.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
+                        let (cx0, cx1) = (((lo[0] - x0) / cell).floor().max(0.0) as usize, (((hi[0] - x0) / cell).ceil() as usize).min(w - 1));
+                        let (cz0, cz1) = (((lo[1] - z0) / cell).floor().max(0.0) as usize, (((hi[1] - z0) / cell).ceil() as usize).min(h - 1));
+                        let fake = crate::kcl::Triangle { v, flag: 0 };
+                        let flipped = crate::kcl::Triangle { v: [v[0], v[2], v[1]], flag: 0 };
+                        for cz in cz0..=cz1 {
+                            for cx in cx0..=cx1 {
+                                let i = cz * w + cx;
+                                if floor[i].is_nan() || miny < floor[i] + 800.0 {
+                                    continue;
+                                }
+                                let (x, z) = (x0 + (cx as f64 + 0.5) * cell, z0 + (cz as f64 + 0.5) * cell);
+                                let hit = [&fake, &flipped].iter().any(|t| crate::kcl::floor_at_any(std::slice::from_ref(*t), x, z).is_some());
+                                if hit {
+                                    cover[i] = if !glass { 1 } else if cover[i] == 0 { 2 } else { cover[i] };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut rgba = vec![0u8; w * h * 4];
+            for i in 0..w * h {
+                let c = if floor[i].is_nan() { [0, 0, 0] } else { [[230, 40, 40], [150, 150, 150], [60, 90, 230]][cover[i] as usize] };
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+            let mut enc = png::Encoder::new(fs::File::create(out)?, w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()?.write_image_data(&rgba)?;
+            println!("x0 {x0} z0 {z0} cell {cell}: pixel (px, pz) = Wii ({x0} + px*{cell}, {z0} + pz*{cell})");
+            return Ok(());
+        }
+    }
+    if let [cmd, file, want] = args {
+        if cmd == "wii-srt" {
+            // Each layer's wrap modes and texture SRT for one material (MDL0 v11 layout).
+            let d = fs::read(file)?;
+            let br = crate::brres::load(&d)?;
+            for m in &br.models {
+                for (i, mat) in m.materials.iter().enumerate() {
+                    if mat.name != *want {
+                        continue;
+                    }
+                    let off = m.material_offsets[i];
+                    let be32 = |o: usize| u32::from_be_bytes(d[o..o + 4].try_into().unwrap());
+                    let f = |o: usize| f32::from_bits(be32(o));
+                    let (n, lo) = (be32(off + 0x2C) as usize, off + be32(off + 0x30) as usize);
+                    println!("{} cull {} flags {:#010x} mode {}", mat.name, be32(off + 0x18), be32(off + 0x1A8), be32(off + 0x1AC));
+                    for l in 0..n {
+                        let lay = lo + l * 0x34;
+                        let s = off + 0x1B0 + l * 0x14;
+                        println!(
+                            "  layer {l} {} wrap {} {} scale [{} {}] rot {} trans [{} {}]",
+                            mat.textures.get(l).map_or("", String::as_str),
+                            be32(lay + 0x18),
+                            be32(lay + 0x1C),
+                            f(s),
+                            f(s + 4),
+                            f(s + 8),
+                            f(s + 12),
+                            f(s + 16)
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if cmd == "wii-tris" {
+            // Triangles of one material: centroid and unit normal in Wii units.
+            let br = crate::brres::load(&fs::read(file)?)?;
+            for m in &br.models {
+                for d in &m.draws {
+                    let (mat, o) = (&m.materials[d.mat_id as usize], &m.objects[d.obj_id as usize]);
+                    if mat.name != *want {
+                        continue;
+                    }
+                    for t in o.indices.chunks_exact(3) {
+                        let [a, b, c] = [0, 1, 2].map(|k| o.positions[t[k] as usize]);
+                        let (e1, e2) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
+                        let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+                        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+                        let cen = [0, 1, 2].map(|k| (a[k] + b[k] + c[k]) / 3.0);
+                        let uvc = |uv: &[[f64; 2]]| if uv.is_empty() { [0.0, 0.0] } else { [0, 1].map(|j| (uv[t[0] as usize][j] + uv[t[1] as usize][j] + uv[t[2] as usize][j]) / 3.0) };
+                        println!("{:<20} c {cen:>8.0?} n [{:.2} {:.2} {:.2}] miny {:.0} uv0 {:.3?} uv1 {:.3?}", o.name, n[0] / l, n[1] / l, n[2] / l, a[1].min(b[1]).min(c[1]), uvc(&o.uvs), uvc(&o.uv1));
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+    if let [cmd, file, out] = args {
+        if cmd == "wii-tex" {
+            // Dump every texture to PNG and each material's UV ranges, for checking by eye.
+            let raw = fs::read(file)?;
+            fs::create_dir_all(out)?;
+            for (name, t) in crate::brres::load_textures(&raw)? {
+                let mut enc = png::Encoder::new(fs::File::create(Path::new(out).join(format!("{name}.png")))?, t.width, t.height);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.write_header()?.write_image_data(&t.rgba)?;
+            }
+            let br = crate::brres::load(&raw)?;
+            for m in &br.models {
+                for d in &m.draws {
+                    let (mat, o) = (&m.materials[d.mat_id as usize], &m.objects[d.obj_id as usize]);
+                    let range = |uv: &[[f64; 2]]| {
+                        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+                        for p in uv {
+                            for k in 0..2 {
+                                lo[k] = lo[k].min(p[k]);
+                                hi[k] = hi[k].max(p[k]);
+                            }
+                        }
+                        format!("{lo:.2?}..{hi:.2?}")
+                    };
+                    println!("{:<14} {:<24} uv0 {} uv1 {}", mat.name, o.name, range(&o.uvs), if o.has_uv1 { range(&o.uv1) } else { "-".into() });
+                }
             }
             return Ok(());
         }
