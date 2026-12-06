@@ -41,7 +41,7 @@ That writes `course_model.brres`, `course.kmp`, `course.kcl`, the object `.brres
   - `wbfs-extract`: extracts files from a Wii `.wbfs` image using `MKW_WII_COMMON_KEY` from the environment.
   - `textures`: converts Wii `TEX0` textures to Switch 2 BNTX files (`extracted/mod/model/Tex/*.bntx.zs`), PBR normal/mix maps, and `manifest.json`.
   - `model`: converts a Wii course `.brres` (plus optional `--escalator` and `--skybox`) into a Mario Kart World `.bfres.zs` model, scaled by 0.012 and optionally anchored to the KMP start point.
-  - `collision`: converts a Mario Kart Wii `.kcl` (plus optional `--escalator-kcl`) into a Switch 2 `.bphsh.zs` Phive `hknpMeshShape` file with road, off-road, wall, and boost material tags.
+  - `collision`: converts a Mario Kart Wii `.kcl` (plus optional `--escalator-kcl`) into a Switch 2 `.bphsh.zs` Phive `hknpMeshShape` file with road, off-road, wall, boost, trick pole, and Lakitu pickup material tags.
   - `bwav`: converts a Wii DSP-ADPCM `.brstm` track into a Switch 2 `.bwav` audio stream.
   - `kmp` and `scale`: read a Mario Kart Wii KMP file, and compare its route with a Mario Kart World course to measure the Wii-to-Switch scale.
   - `inspect`: prints header, mesh, material, texture, Phive, BYML, and SARC metadata.
