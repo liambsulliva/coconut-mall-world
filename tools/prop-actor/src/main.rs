@@ -69,6 +69,32 @@ fn use_part_trampoline_params(actor: &mut Byml) {
     }
 }
 
+/// The shipped bounce pad whose contact wiring the course part takes. Every shipped trampoline
+/// (the bounce pads, `CmnObj_TrampolineKinoko000`, the cloud and the flower) gives its rigid body
+/// controller a contact collection. Through it, `Obj_Trampoline` sees a kart land on the
+/// trampoline faces.
+const PART_TRAMPOLINE_BODY: &str = "CmnObj_JumpFloor002_A_00";
+
+/// Points the part's physics controller set at `PART_TRAMPOLINE_BODY`'s controller and its
+/// `Common` contact collection. The template's `StageDefault` controller collects no contacts,
+/// so with it nothing bounces. The controller binds to the rigid body by name, so the body takes
+/// that name too. It stays `StageDefault`: ground, with the course's mass.
+fn collect_trampoline_contacts(set: &mut Byml) {
+    let Some(Byml::Array(bodies)) = set.get_mut("RigidBodyEntityNamePathAry") else { return };
+    for body in bodies {
+        body.insert("Name", Byml::Str(PART_TRAMPOLINE_BODY.into()));
+    }
+    let entry = |path: String, name: &str| {
+        let mut e = Byml::map();
+        e.insert("FilePath", Byml::Str(path));
+        e.insert("Name", Byml::Str(name.into()));
+        Byml::Array(vec![e])
+    };
+    set.insert("CColEntityNamePathAry", entry("Work/Phive/ContactCollectionEntityParam/Common.phive__ContactCollectionEntityParam.gyml".into(), PART_TRAMPOLINE_BODY));
+    let controller = format!("Work/Phive/RigidBodyControllerEntityParam/{PART_TRAMPOLINE_BODY}.phive__RigidBodyControllerEntityParam.gyml");
+    set.insert("ControllerEntityNamePathAry", entry(controller, "MainController"));
+}
+
 /// The narrowest gate on a lap side rail, in metres.
 const LAP_SIDE_RAIL_MIN_WIDTH: f32 = 60.0;
 
@@ -742,6 +768,7 @@ fn main() -> Result<()> {
                     }
                 }
                 "modelinfo_general_format" => cast_live_shadows(&mut root),
+                "phive_general_format" => collect_trampoline_contacts(&mut root),
                 "fmdbsummary_general_format" => {
                     set_vec(&mut root, "BoundingMin", bounds.min)?;
                     set_vec(&mut root, "BoundingMax", bounds.max)?;
@@ -2056,6 +2083,31 @@ mod tests {
         let (table, _) = byml::from_bytes(&shipped).unwrap();
         let trampoline = table.get("GameParameters").and_then(|g| g.get("Trampoline")).expect("no Trampoline parameters");
         assert!(trampoline.get("IsNeedReactGPUMAnim").is_none(), "{entry} plays a react motion");
+    }
+
+    /// The course part, whose bounce tops are the shipped Trampoline material
+    /// (`phive_writer::material_rows_cover_every_tag`), collects contacts the way the shipped
+    /// bounce pad does: its controller and contact collection, bound to the part's rigid body.
+    #[test]
+    fn course_part_collects_contacts_like_the_shipped_bounce_pad() {
+        let Some(romfs) = stage_ui::tests::romfs() else { return };
+        let a = Args::defaults().unwrap();
+        let read = |dir: &Path| mkwtrack::sarc::read(&read_file(&find_file(&dir.join("System/GymlArchive"), "phive_general_format.Product_").unwrap()).unwrap()).unwrap();
+        let set = |files: &BTreeMap<String, Vec<u8>>, part: &str| byml::from_bytes(&files[&format!("Phive/ControllerSetParam/{part}.phive__ControllerSetParam.bgyml")]).unwrap().0;
+        let shipped_files = read(&romfs);
+        let shipped = set(&shipped_files, PART_TRAMPOLINE_BODY);
+        let mut part = set(&read(&a.template), &format!("CmnObj_{TEMPLATE_PART}_A_00"));
+        collect_trampoline_contacts(&mut part);
+        for key in ["CColEntityNamePathAry", "ControllerEntityNamePathAry"] {
+            assert_eq!(part.get(key), shipped.get(key), "{key}");
+        }
+        let controller = pack_entry(part.get("ControllerEntityNamePathAry").and_then(|c| c.as_array()).and_then(|c| c[0].get("FilePath")).and_then(Byml::as_str).unwrap()).unwrap();
+        let (controller, _) = byml::from_bytes(&shipped_files[&controller]).unwrap();
+        let unit = &controller.get("RigidBodyControllerUnitAry").and_then(|u| u.as_array()).unwrap()[0];
+        let body = &part.get("RigidBodyEntityNamePathAry").and_then(|b| b.as_array()).unwrap()[0];
+        assert_eq!(unit.get("Name"), body.get("Name"));
+        assert_eq!(unit.get("ContactCollectionName").and_then(Byml::as_str), Some(PART_TRAMPOLINE_BODY));
+        assert!(body.get("FilePath").and_then(Byml::as_str).unwrap().contains("/StageDefault."), "the part's body stays StageDefault ground");
     }
 
     #[test]
