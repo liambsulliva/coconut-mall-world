@@ -4271,10 +4271,10 @@ mod tests {
 
         // Escalator rails draw no pipe; strip rails sit half-buried in the road.
         let esc_rails: Vec<_> = all.iter().filter(|r| r.kind == rails::Kind::Escalator).cloned().collect();
-        assert!(rails::pipe_part(&esc_rails, &pose, [0.0; 3]).positions.is_empty());
+        assert!(rails::pipe_part(&esc_rails, &pose, [0.0; 3], &|_, _| false).positions.is_empty());
         let strip_rails: Vec<_> = all.iter().filter(|r| r.kind == rails::Kind::Strip).cloned().collect();
         for r in &strip_rails {
-            let part = rails::pipe_part(std::slice::from_ref(r), &pose, [0.0; 3]);
+            let part = rails::pipe_part(std::slice::from_ref(r), &pose, [0.0; 3], &|_, _| false);
             let y_min = r.points.iter().map(|&p| pose.world(p)[1]).fold(f64::MAX, f64::min);
             let y_max = r.points.iter().map(|&p| pose.world(p)[1]).fold(f64::MIN, f64::max);
             let lo = part.positions.iter().map(|p| p[1]).fold(f64::MAX, f64::min);

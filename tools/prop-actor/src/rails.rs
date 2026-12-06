@@ -58,6 +58,8 @@ const PIPE: &str = "CmnTex_Stage_ToadFactory_PipeRail_00";
 /// length one U repeat covers.
 pub const PIPE_RADIUS: f64 = 0.47;
 const PIPE_SIDES: usize = 10;
+/// Rings in a ball cap on an open pipe end, from the pipe's rim to the tip.
+const PIPE_CAP_RINGS: usize = 4;
 const PIPE_V: f64 = 0.309;
 const PIPE_U_LENGTH: f64 = 8.79;
 
@@ -2334,8 +2336,11 @@ const LOOP_TANGENT: f64 = 2.0;
 /// Spacing of a fountain loop's written points, in metres: the rims have four lobes, about 20 m
 /// apart round them, which `CURVE_STEP` would cut across.
 const LOOP_STEP: f64 = 4.0;
-/// How far out past a fountain's rim, in metres, the route point lies that its wrench aims at.
+/// How far out past a fountain's rim, in metres, the route point lies that its first wrench's
+/// loop points at.
 const LOOP_AIM: f64 = 12.0;
+/// How far back round a fountain loop, in metres, its second wrench stands from its first.
+const LOOP_WRENCH_GAP: f64 = 8.0;
 /// How far above and below a fountain's rim, in metres, the route that passes it runs.
 const LOOP_ROUTE_RISE: f64 = 6.0;
 
@@ -2355,6 +2360,9 @@ const WRENCH_RECT: ([f32; 2], [f32; 2]) = ([0.0, 0.0], [0.5, 0.5]);
 const END_LOOK: f64 = 6.0;
 /// The deepest drop off a rail end, in metres, that still lands on floor.
 const END_DROP: f64 = 12.0;
+/// The deepest step down off a rail end, in metres, that a kart rolls off onto whatever floor
+/// lies there, as off a kerb: the grass a ledge rail runs along.
+const END_STEP: f64 = 2.0;
 /// The deepest drop, in metres, to the route a dead end's wrench aims at. Upper balconies
 /// sit up to 29 m over the track below.
 const END_AIM_DROP: f64 = 30.0;
@@ -2524,10 +2532,12 @@ fn route_after(route: &[V3], c: V3, y: f64, rim: f64) -> Option<V3> {
 }
 
 /// One closed rail round the rim of each fountain (KMP `GOBJ` 11), going the way the route
-/// passes it, and its wrench. Each loop starts and ends at its wrench: the point on the rim
-/// whose way round points most nearly at where the route goes next, so a kart riding the loop
-/// meets the wrench within one lap and is thrown on along the route.
-pub fn fountain_loops(tris: &[Tri], k: &kmp::Kmp) -> Vec<(Rail, Wrench)> {
+/// passes it, and its two wrenches, which throw a kart off the loop onto the track before it can
+/// circle the fountain. The loop starts and ends at the first: the point on the rim whose way
+/// round points most nearly at where the route goes next. The second stands `LOOP_WRENCH_GAP`
+/// back round the loop from it, on the side the route passes. Each throws out from the rim, half
+/// way between the loop's way round and straight out, as Liam drew them.
+pub fn fountain_loops(tris: &[Tri], k: &kmp::Kmp) -> Vec<(Rail, Vec<Wrench>)> {
     let route = route_points(k);
     let mut out = vec![];
     for (i, c) in fountains(k).into_iter().enumerate() {
@@ -2543,12 +2553,15 @@ pub fn fountain_loops(tris: &[Tri], k: &kmp::Kmp) -> Vec<(Rail, Wrench)> {
         let ahead = |j: usize| unit([ring[(j + span) % n][0] - ring[(j + n - span) % n][0], 0.0, ring[(j + span) % n][2] - ring[(j + n - span) % n][2]]);
         let toward = |j: usize| unit([target[0] - ring[j][0], 0.0, target[2] - ring[j][2]]);
         let seam = (0..n).max_by(|&a, &b| dot(ahead(a), toward(a)).total_cmp(&dot(ahead(b), toward(b)))).unwrap_or(0);
+        let gap = (((LOOP_WRENCH_GAP / SCALE) / (length(&ring) / n as f64)).round() as usize).clamp(1, n / 2);
+        let outward = |j: usize| unit([ring[j][0] - c[0], 0.0, ring[j][2] - c[2]]);
+        let spots = [seam, (seam + n - gap) % n].map(|j| (ring[j], unit(add(ahead(j), outward(j)))));
         ring.rotate_left(seam);
         ring.push(ring[0]);
         let rail = Rail { kind: Kind::Fountain, label: format!("fountain {i} loop"), points: ring, curved: true, riser: vec![] };
-        let at = add(rail.points[0], [0.0, rail.ride_lift() / SCALE, 0.0]);
-        let wrench = Wrench { label: format!("fountain {i} wrench"), at, dir: unit([target[0] - at[0], 0.0, target[2] - at[2]]) };
-        out.push((rail, wrench));
+        let lift = [0.0, rail.ride_lift() / SCALE, 0.0];
+        let wrenches = spots.iter().zip(["a", "b"]).map(|(&(p, dir), tag)| Wrench { label: format!("fountain {i} wrench {tag}"), at: add(p, lift), dir }).collect();
+        out.push((rail, wrenches));
     }
     out
 }
@@ -2569,8 +2582,10 @@ fn back_from_end(points: &[V3], back: f64) -> (V3, V3) {
 
 /// Whether the last end of `points` (a rail ridden `lift` above it) is a dead end, and if it is,
 /// the wrench that turns a kart off it towards the route. A dead end has a wall across the way
-/// on within `END_LOOK`, or no floor within `END_DROP` below the way on,
-/// or only floor that `off` calls off the track. Its wrench starts
+/// on within `END_LOOK`, or a kart riding straight off it lands somewhere other than track: no
+/// end is dead where it lands on track from the first to the last of `THROW_LANDING` however far
+/// it falls (`throw_lands`), as off the grassy ledges into the big jump, or steps down no more
+/// than `END_STEP`. Its wrench starts
 /// `END_BACK` back along the rail, stepping back a metre at a time up to `END_BACK_MAX` until a
 /// throw fits, and aims at the route point from `END_AIM` away and at most
 /// `END_AIM_DROP` down that needs the least turn, between `END_TURN`, or else the turn from
@@ -2578,9 +2593,8 @@ fn back_from_end(points: &[V3], back: f64) -> (V3, V3) {
 /// wall in it and lands on track all through `THROW_LANDING`. A low rim such as a fountain's
 /// takes one as well as a balcony does.
 /// An end in the floor, or the end of a closed ring, is no dead end.
-/// The walls include the drawn ones `Ground::with_stage` adds. A `dropped` end is a dead end
-/// whatever lies ahead (`spiral_drop`).
-pub fn end_wrench(label: &str, points: &[V3], lift: f64, dropped: bool, ground: &Ground, route: &[V3], off: &dyn Fn(V3) -> bool) -> EndCheck {
+/// The walls include the drawn ones `Ground::with_stage` adds.
+pub fn end_wrench(label: &str, points: &[V3], lift: f64, ground: &Ground, route: &[V3], off: &dyn Fn(V3) -> bool) -> EndCheck {
     let check = |wrench: Option<Wrench>, why: &str| EndCheck { label: label.into(), wrench, why: why.into() };
     let e = points[points.len() - 1];
     if points.len() < 2 || dist(points[0], e) * SCALE < 1.0 {
@@ -2597,16 +2611,21 @@ pub fn end_wrench(label: &str, points: &[V3], lift: f64, dropped: bool, ground: 
     let walled = ground.wall_across(ride_end, ahead, lo, hi, out);
     let floor = ground.floor_below(ahead, ride_end[1]).filter(|f| (ride_end[1] - f) * SCALE <= END_DROP);
     let on_track = floor.is_some_and(|f| !off([ahead[0], f, ahead[2]]));
-    if !walled && on_track && !dropped {
+    if !walled && on_track {
         return check(None, "track straight on");
+    }
+    if !walled && throw_lands(ground, off, ride_end, out) {
+        return check(None, "rides off onto track");
+    }
+    let step = add(ride_end, mul(out, THROW_LANDING.0 as f64 / SCALE));
+    if !walled && ground.floor_below(step, ride_end[1]).is_some_and(|f| (ride_end[1] - f) * SCALE <= END_STEP) {
+        return check(None, "steps down");
     }
     let yaw = |v: V3| v[0].atan2(v[2]);
     let ahead_why = if walled {
         "wall ahead"
     } else if floor.is_none() {
         "drop ahead"
-    } else if on_track {
-        "spiral wall ends"
     } else {
         "off-track ground ahead"
     };
@@ -2706,20 +2725,10 @@ pub fn end_checks(rails: &[Rail], ground: &Ground, route: &[V3], off: &dyn Fn(V3
         let lift = r.ride_lift() / SCALE;
         let back: Vec<V3> = r.points.iter().rev().copied().collect();
         for (end, points) in [("start", back.as_slice()), ("end", r.points.as_slice())] {
-            out.push(end_wrench(&format!("{} {end}", r.label), points, lift, spiral_drop(r, points, lift, ground), ground, route, off));
+            out.push(end_wrench(&format!("{} {end}", r.label), points, lift, ground, route, off));
         }
     }
     out
-}
-
-/// Whether the last end of `points`, rail `r`'s points ridden `lift` above them, is the low end
-/// of a spiral rail and hangs out of `HOP_REACH` over the floor. The rail stops there with the
-/// wall under it, at the foot of a spiral the race leaves by or at the end of the halfpipe's
-/// edge, and throws karts back onto the route even where the track runs on past it.
-fn spiral_drop(r: &Rail, points: &[V3], lift: f64, ground: &Ground) -> bool {
-    let (first, e) = (points[0], points[points.len() - 1]);
-    let ride = e[1] + lift;
-    r.kind == Kind::SpiralInner && e[1] < first[1] && ground.floor_below(e, ride).is_some_and(|f| (ride - f) * SCALE > HOP_REACH)
 }
 
 /// Off-track ground by the route, as `offtrack::Track` judges it before any rail clears Lakitu
@@ -2737,7 +2746,7 @@ pub fn course_wrenches(model_path: &Path, k: &kmp::Kmp, rails: &[Rail]) -> Resul
     let tris = triangles(&model);
     let kcl_tris = kcl::parse(&std::fs::read(model_path.with_file_name("course.kcl"))?)?;
     let ground = Ground::new(&kcl_tris).with_stage(&tris);
-    let mut out: Vec<Wrench> = if rails.iter().any(Rail::is_loop) { fountain_loops(&tris, k).into_iter().map(|(_, w)| w).collect() } else { vec![] };
+    let mut out: Vec<Wrench> = if rails.iter().any(Rail::is_loop) { fountain_loops(&tris, k).into_iter().flat_map(|(_, w)| w).collect() } else { vec![] };
     out.extend(end_checks(rails, &ground, &route_points(k), &off_track(k, &kcl_tris)).into_iter().filter_map(|c| c.wrench));
     Ok(out)
 }
@@ -3720,11 +3729,15 @@ pub fn rail_point(a: &Byml, b: &Byml, t: f64) -> V3 {
 
 /// The pipe along each piped rail (and along any lifted ramp on a curb rail), as one part in
 /// metres from `centre`: rings of `PIPE_SIDES` corners about every metre on curves and at every
-/// corner on straight runs, resting on the surface or half-buried on parking-lot strips, with flat
-/// ends.
-pub fn pipe_part(rails: &[Rail], place: &Place, centre: V3) -> Part {
+/// corner on straight runs, resting on the surface or half-buried on parking-lot strips. Each end
+/// out in the open gets a ball cap the pipe's own radius in the pipe's own material, so the bare
+/// cut never shows (Liam: "add balls globally to the end of exposed rails"). An end that meets
+/// another pipe, or that `walled` says runs into a wall (given the end and the way out of it, in
+/// world space), stays flat, as nothing shows there. The pipe is drawn only, so the caps add no
+/// collision.
+pub fn pipe_part(rails: &[Rail], place: &Place, centre: V3, walled: &dyn Fn(V3, V3) -> bool) -> Part {
     let (mut positions, mut normals, mut uvs, mut indices) = (vec![], vec![], vec![], vec![]);
-    let mut add_pipe = |w: &[V3], center_lift: f64| {
+    let mut add_pipe = |w: &[V3], center_lift: f64, caps: [bool; 2]| {
         if w.len() < 2 {
             return;
         }
@@ -3753,12 +3766,35 @@ pub fn pipe_part(rails: &[Rail], place: &Place, centre: V3) -> Part {
                 indices.extend([a, b, a + 1, a + 1, b, b + 1]);
             }
         }
-        // Flat ends, facing out along the rail.
-        for (end, out_dir, flip) in [(0usize, -1.0, false), (w.len() - 1, 1.0, true)] {
+        // The ends: a ball cap out in the open, else flat, facing out along the rail.
+        for ((end, out_dir, flip), capped) in [(0usize, -1.0, false), (w.len() - 1, 1.0, true)].into_iter().zip(caps) {
             let dir = unit(sub(w[(end + 1).min(w.len() - 1)], w[end.saturating_sub(1)]));
             let n = mul(dir, out_dir);
             let up = up_of(dir);
             let c = add(sub(w[end], centre), mul(up, center_lift));
+            if capped {
+                let side = cross(up, dir);
+                let u0 = uvs[(base + end as u32 * ring) as usize][0];
+                let mut prev = base + end as u32 * ring;
+                for k in 1..=PIPE_CAP_RINGS {
+                    let phi = std::f64::consts::FRAC_PI_2 * k as f64 / PIPE_CAP_RINGS as f64;
+                    let first = positions.len() as u32;
+                    for j in 0..=PIPE_SIDES {
+                        let a = std::f64::consts::TAU * j as f64 / PIPE_SIDES as f64;
+                        let radial = add(mul(side, -a.sin()), mul(up, -a.cos()));
+                        let nn = add(mul(radial, phi.cos()), mul(n, phi.sin()));
+                        positions.push(add(c, mul(nn, PIPE_RADIUS)));
+                        normals.push(nn);
+                        uvs.push([u0 + out_dir * PIPE_RADIUS * phi / PIPE_U_LENGTH, PIPE_V * j as f64 / PIPE_SIDES as f64]);
+                    }
+                    for j in 0..PIPE_SIDES as u32 {
+                        let (a, b) = (prev + j, first + j);
+                        if flip { indices.extend([a, b, a + 1, a + 1, b, b + 1]) } else { indices.extend([a, a + 1, b, a + 1, b + 1, b]) }
+                    }
+                    prev = first;
+                }
+                continue;
+            }
             let hub = positions.len() as u32;
             positions.push(c);
             normals.push(n);
@@ -3775,16 +3811,25 @@ pub fn pipe_part(rails: &[Rail], place: &Place, centre: V3) -> Part {
             }
         }
     };
-    for rail in rails {
-        if rail.has_pipe() {
-            // Curved pipes follow the written curve, about one ring a metre, so they sit under the ride.
-            let w: Vec<V3> = if rail.curved {
-                runs(rail, place).iter().flat_map(|r| trace(r, 1.0)).collect()
-            } else {
-                rail.points.iter().map(|&p| place.world(p)).collect()
-            };
-            add_pipe(&w, rail.pipe_center_lift());
+    // Curved pipes follow the written curve, about one ring a metre, so they sit under the ride.
+    let pipes: Vec<(Vec<V3>, f64)> = rails
+        .iter()
+        .filter(|r| r.has_pipe())
+        .map(|rail| {
+            let w: Vec<V3> = if rail.curved { runs(rail, place).iter().flat_map(|r| trace(r, 1.0)).collect() } else { rail.points.iter().map(|&p| place.world(p)).collect() };
+            (w, rail.pipe_center_lift())
+        })
+        .collect();
+    for (i, (w, lift)) in pipes.iter().enumerate() {
+        if w.len() < 2 {
+            continue;
         }
+        let closed = dist(w[0], w[w.len() - 1]) < PIPE_RADIUS;
+        let open = |p: V3, prev: V3| {
+            let joins = pipes.iter().enumerate().any(|(o, (v, _))| o != i && v.windows(2).any(|s| seg_dist(p, s[0], s[1]) < 2.0 * PIPE_RADIUS));
+            !closed && !joins && !walled(p, unit(sub(p, prev)))
+        };
+        add_pipe(w, *lift, [open(w[0], w[1]), open(w[w.len() - 1], w[w.len() - 2])]);
     }
     let mut textures = BTreeMap::new();
     textures.insert("_a0".to_string(), format!("{PIPE}_Alb"));
@@ -3848,7 +3893,14 @@ pub fn build(romfs: &Path, brres_path: &Path, kmp_path: &Path, at: V3, yaw: f64,
     };
     let mut built = Built { rails, graph, model: None, wrenches, pickups };
     if built.rails.iter().any(Rail::has_pipe) {
-        let mut part = pipe_part(&built.rails, &place, at);
+        let model_tris = triangles(&brres::load(&std::fs::read(brres_path)?)?);
+        let ground = Ground::new(&kcl::parse(&std::fs::read(brres_path.with_file_name("course.kcl"))?)?).with_stage(&model_tris);
+        // A pipe end runs into a wall when one stands within a pipe's width out past it.
+        let walled = |p: V3, out: V3| {
+            let (a, b) = (place.wii(p), place.wii(add(p, mul(out, 2.0 * PIPE_RADIUS))));
+            ground.blocked(a, b, a[1] - PIPE_RADIUS / SCALE, a[1] + PIPE_RADIUS / SCALE)
+        };
+        let mut part = pipe_part(&built.rails, &place, at, &walled);
         let donor_path = romfs.join(format!("Model/CmnObj_{SHIPPED}.CmnObj_{SHIPPED}_A.bfres.zs"));
         let donor = Donor::load(&donor_path)?;
         let samplers = donor.samplers(DONOR_MATERIAL);
@@ -4019,7 +4071,7 @@ mod tests {
             assert_eq!(graph.len(), 1);
             assert!(pts.len() > 12);
             let bare = matches!(kind, Kind::Escalator | Kind::Handrail | Kind::Curb);
-            assert_eq!(pipe_part(rails, &place, place.at).positions.is_empty(), bare);
+            assert_eq!(pipe_part(rails, &place, place.at, &|_, _| false).positions.is_empty(), bare);
             let first = pts[0].vec3("Translation", [0.0; 3]).map(f64::from);
             let lift = dist(first, place.world(rail.points[0]));
             let expected_lift = match kind {
@@ -4194,12 +4246,13 @@ mod tests {
     }
 
     /// The wrench rule for the whole course. Every dead end of every rail gets a wrench, unless
-    /// it hands off: to the road (track straight on, or the rail ends in the floor), to another
-    /// rail whose end lies within 2 m, or to Lakitu, where no heading at any spot `end_wrench`
-    /// tries lands a throw on track (checked heading by heading, all the way round). Every
-    /// wrench points out the way it throws, as Liam drew it: the model's hub-to-jaw axis (+Z)
-    /// within 20 degrees of level and along the throw in plan, with its flat face (+Y) level,
-    /// so it neither stands up nor tips over.
+    /// it hands off: to the road (track straight on, riding off lands on track, a step down, or
+    /// the rail ends in the floor), to another rail whose end lies within 2 m, or to Lakitu,
+    /// where no heading at any spot `end_wrench` tries lands a throw on track (checked heading
+    /// by heading, all the way round). Each fountain loop has two, and both throw onto track.
+    /// Every wrench lies parallel to the ground, pointing out the way it throws, as Liam drew
+    /// it: the model's hub-to-jaw axis (+Z) level and along the throw in plan, with its flat
+    /// face (+Y) level, so it neither stands up nor tips over.
     #[test]
     fn every_dead_rail_end_has_an_outward_wrench() {
         let Some(c) = course() else { return };
@@ -4213,12 +4266,17 @@ mod tests {
         let wrenches = course_wrenches(&c.dir.join("course_model.brres"), &c.kmp, &rails).unwrap();
         assert!(wrenches.len() <= crate::WRENCH_DRAWS, "{} wrenches, past the {} cap", wrenches.len(), crate::WRENCH_DRAWS);
         let place = place(&c);
+        let loops: Vec<&Wrench> = wrenches.iter().filter(|w| w.label.starts_with("fountain")).collect();
+        assert_eq!(loops.len(), 2 * fountains(&c.kmp).len(), "two wrenches on each fountain loop");
+        for w in &loops {
+            assert!(throw_lands(&ground, &off, w.at, w.dir), "{}: its throw doesn't land on track", w.label);
+        }
         for w in &wrenches {
             let (_, _, _, rot) = wrench_pose(w, &place);
             let (jaw, face) = (euler_turn(rot, [0.0, 0.0, 1.0]), euler_turn(rot, [0.0, 1.0, 0.0]));
             let tilt = jaw[1].clamp(-1.0, 1.0).asin().to_degrees();
             let plan = unit(sub(place.world(add(w.at, w.dir)), place.world(w.at)));
-            assert!(tilt.abs() < 20.0, "{}: jaw {tilt:.1} deg off level", w.label);
+            assert!(tilt.abs() < 0.5, "{}: jaw {tilt:.1} deg off level", w.label);
             assert!(dot(unit([jaw[0], 0.0, jaw[2]]), plan) > 0.98, "{}: jaw {jaw:?} not out along the throw {plan:?}", w.label);
             assert!(face[1].abs() < 0.03, "{}: face {face:?} tips over", w.label);
         }
@@ -4232,7 +4290,7 @@ mod tests {
                 let e = iter.next().unwrap();
                 let end = pts[pts.len() - 1];
                 let handoff = ends.iter().any(|(l, p)| *l != r.label && dist(*p, end) * SCALE <= 2.0);
-                if e.wrench.is_some() || handoff || matches!(e.why.as_str(), "closed ring, no end" | "ends in the floor" | "track straight on") {
+                if e.wrench.is_some() || handoff || matches!(e.why.as_str(), "closed ring, no end" | "ends in the floor" | "track straight on" | "rides off onto track" | "steps down") {
                     continue;
                 }
                 let max_back = (length(pts) * SCALE * 0.5).min(END_BACK_MAX).max(END_BACK);
@@ -4265,13 +4323,11 @@ mod tests {
         for e in &checks {
             println!("END {:34} {} {}", e.label, if e.wrench.is_some() { "WRENCH" } else { "-     " }, e.why);
         }
-        // Liam's spot: the foot of the mall spiral's inner rail, by the arch, throws karts back onto
-        // the route.
-        for label in ["spiral 0 SpiralInner end"] {
-            let end = checks.iter().find(|e| e.label == label).unwrap();
-            let w = end.wrench.as_ref().unwrap_or_else(|| panic!("no wrench at {label}: {}", end.why));
-            let near = route.iter().min_by(|a, b| plan_dist(**a, w.at).total_cmp(&plan_dist(**b, w.at))).unwrap();
-            assert!(dot(w.dir, unit([near[0] - w.at[0], 0.0, near[2] - w.at[2]])) > 0.0, "{label}: the wrench throws away from the route");
+        // The ends Liam scribbled out on ExpFix72: the outdoor spiral's foot over the plaza sand,
+        // and the grassy ledges by the perforated wall and before the big jump.
+        for label in ["spiral 1 SpiralInner end", "grassy ledge 2 start", "grassy ledge 2 end", "grassy ledge 3 start", "grassy ledge 3 end"] {
+            let end = checks.iter().find(|e| e.label == label).unwrap_or_else(|| panic!("no rail end {label}"));
+            assert!(end.wrench.is_none(), "{label} has a wrench: {}", end.why);
         }
     }
 
