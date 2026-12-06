@@ -315,9 +315,8 @@ const MODEL_USAGE: &str = "usage: prop-actor model COURSE.brres OUT.bfres.zs FIL
 /// materials take an ambient occlusion map (`_occ0`, white here) where bake-lit donors sample
 /// `CmnTex_Replace_*` lightmaps that a new actor doesn't have.
 ///
-/// Textures a Wii SRT0 animation scrolls along V at close to `UV_SCROLL_PER_FRAME` copy a
-/// scrolling donor instead: `--scroll-material` when opaque, `--scroll-cutout-material` when cut
-/// out.
+/// Opaque textures a Wii SRT0 animation scrolls along V at close to `UV_SCROLL_PER_FRAME` copy
+/// `--scroll-material`, the escalator treads' donor, and cut-out ones stay still (`course_donor`).
 /// A donor's model file; some objects ship only part variants (MissionGate has `_G`, `_M`, `_S`).
 fn donor_file(romfs: &Path, name: &str) -> PathBuf {
     let dir = romfs.join("Model");
@@ -353,10 +352,6 @@ pub fn model(args: &[String]) -> Result<()> {
     let mut scroll_donor = "CmnObj_ElevatorDonkeyKong000".to_string();
     // Scrolls UV0, emits nothing, and takes exactly this model's vertex attributes.
     let mut scroll = "Mt_CmnTex_Stage_DonkeyKong_Wire_00".to_string();
-    // Scrolls UV0 too and cuts out by the albedo's alpha, for the Wii's translucent scrolling
-    // textures, such as the fountains' falling water.
-    let mut scroll_cutout_donor = "CmnObj_MissionGate003".to_string();
-    let mut scroll_cutout = "Mt_GoalNeon_Cutout".to_string();
     let mut pos = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -383,8 +378,6 @@ pub fn model(args: &[String]) -> Result<()> {
             "--glass-material" => glass = v,
             "--scroll-donor" => scroll_donor = v,
             "--scroll-material" => scroll = v,
-            "--scroll-cutout-donor" => scroll_cutout_donor = v,
-            "--scroll-cutout-material" => scroll_cutout = v,
             _ => return Err(format!("unknown option {a}\n{MODEL_USAGE}").into()),
         }
     }
@@ -411,13 +404,13 @@ pub fn model(args: &[String]) -> Result<()> {
     if !scroll_model.materials.contains_key(&scroll) {
         return Err(format!("{} has no material {scroll}", scroll_path.display()).into());
     }
+    check_scroll_donor(&scroll, &scroll_model.samplers(&scroll))?;
     donor.extra.push(scroll_model);
-    let scroll_cutout_path = donor_file(&romfs, &scroll_cutout_donor);
-    let scroll_cutout_model = Donor::load(&scroll_cutout_path)?;
-    if !scroll_cutout_model.materials.contains_key(&scroll_cutout) {
-        return Err(format!("{} has no material {scroll_cutout}", scroll_cutout_path.display()).into());
-    }
-    donor.extra.push(scroll_cutout_model);
+    let donor_of = |copies: Copies| match copies {
+        Copies::Material => material.clone(),
+        Copies::Cutout => cutout.clone(),
+        Copies::Scroll => scroll.clone(),
+    };
     for name in [&material, &cutout] {
         if !donor.materials.contains_key(name) {
             let have: Vec<_> = donor.materials.keys().collect();
@@ -699,27 +692,18 @@ pub fn model(args: &[String]) -> Result<()> {
                     }
                 }
             }
-            // A Wii SRT0 animation scrolls some textures. The model has one UV scroll for every
-            // material copied from a scrolling donor (`UV_SCROLL_PER_FRAME`), so a texture that
-            // scrolls close to it takes it, and the rest stay still. A cutout only scrolls when it
-            // is translucent on the Wii, as only those keep their alpha in the albedo, which the
-            // cutout scroll donor cuts by.
+            // A Wii SRT0 animation scrolls some textures (`course_donor` says which scroll).
             let scroll_speed = tex.and_then(|t| {
                 let layer = layers.iter().position(|n| *n == t)?;
                 let speed = course.scrolls.get(&mat.name)?.get(&layer)?;
                 let mirror = course_mirrored.get(t).copied().unwrap_or([false; 2]);
                 Some([0, 1].map(|k| speed[k] * if mirror[k] { 0.5 } else { 1.0 }))
             });
-            let scrolls = scroll_speed.is_some_and(takes_uv_scroll) && (!is_cutout || d.xlu);
-            if let (Some(speed), false) = (scroll_speed, scrolls) {
-                eprintln!("model: {} stays still; the Wii scrolls it {speed:.5?} a frame, and the model's one scroll is {UV_SCROLL_PER_FRAME} along V", mat.name);
+            let copies = course_donor(scroll_speed, is_cutout);
+            if let (Some(speed), false) = (scroll_speed, copies == Copies::Scroll) {
+                eprintln!("model: {} stays still; the Wii scrolls it {speed:.5?} a frame, and only opaque textures near {UV_SCROLL_PER_FRAME} along V take the model's one scroll", mat.name);
             }
-            let donor_material = match (scrolls, is_cutout) {
-                (true, true) => scroll_cutout.clone(),
-                (true, false) => scroll.clone(),
-                (false, true) => cutout.clone(),
-                (false, false) => material.clone(),
-            };
+            let donor_material = donor_of(copies);
             // Split by how the face is lit, each share with its own albedo.
             let mut shares: [Vec<u32>; 4] = Default::default();
             for tri in indices.chunks_exact(3) {
@@ -869,7 +853,7 @@ pub fn model(args: &[String]) -> Result<()> {
                         parts.push(Part {
                             name: format!("esc_{esc_idx}_{dk}_{}_tread", obj.name),
                             material: format!("esc_{esc_idx}_{dk}_{}_tread", mat.name),
-                            donor_material: scroll.clone(),
+                            donor_material: donor_of(TREADS_COPY),
                             textures: tread_tex,
                             positions: corners.iter().map(|&i| xform_p(positions[i as usize])).collect(),
                             normals: corners.iter().map(|&i| xform_n(normals[i as usize])).collect(),
@@ -1649,6 +1633,32 @@ mod tests {
     }
 
     #[test]
+    fn treads_keep_their_donor_off_the_srt0_path() {
+        assert_eq!(TREADS_COPY, Copies::Scroll);
+        // Whatever the Wii scrolls, the SRT0 path's only scrolling donor is the treads' own, and
+        // a cutout never scrolls.
+        for speed in [None, Some([0.0, 1.0 / 64.0]), Some([0.0, UV_SCROLL_PER_FRAME]), Some([-0.00025, 0.0]), Some([0.0, 0.05])] {
+            assert_eq!(course_donor(speed, true), Copies::Cutout, "{speed:?}");
+            let opaque = course_donor(speed, false);
+            assert!(opaque == Copies::Material || opaque == TREADS_COPY, "{speed:?}: {opaque:?}");
+        }
+        assert_eq!(course_donor(Some([0.0, 1.0 / 64.0]), false), TREADS_COPY);
+        assert_eq!(course_donor(None, false), Copies::Material);
+        // The escalator file has no SRT0, so no tread material takes a scroll speed from one.
+        let Some(dir) = wii_course_dir() else { return };
+        let escalator = brres::load(&fs::read(dir.join("escalator.brres")).unwrap()).unwrap();
+        assert!(escalator.scrolls.is_empty(), "{:?}", escalator.scrolls);
+    }
+
+    #[test]
+    fn scroll_donor_draws_the_albedo_untinted() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(check_scroll_donor("Mt_CmnTex_Stage_DonkeyKong_Wire_00", &names(&["_a0", "_n0", "_occ0", "mix0"])).is_ok());
+        assert!(check_scroll_donor("Mt_GoalNeon_Cutout", &names(&["_a0", "_e0"])).is_err());
+        assert!(check_scroll_donor("no albedo", &names(&["_n0", "mix0"])).is_err());
+    }
+
+    #[test]
     fn lightmap_uvs_follow_the_vertices_subset_keeps() {
         let positions: Vec<[f64; 3]> = (0..5).map(|i| [i as f64, 0.0, 0.0]).collect();
         let normals = vec![[0.0, 1.0, 0.0]; 5];
@@ -2303,7 +2313,7 @@ fn shaft_bands(tris: &[[ShaftCorner; 3]]) -> Vec<Vec<[ShaftCorner; 3]>> {
 /// The Wii's whole-course lightmap, which some materials pair with a tiled albedo.
 const LIGHTMAP_TEX: &str = "sh_shadow";
 
-/// How far UV0 moves along V each frame on the materials copied from the scrolling donors: the
+/// How far UV0 moves along V each frame on the materials copied from the scrolling donor: the
 /// model's one ShapeUVAnim scroll, which `main` writes into its ModelInfo.
 pub const UV_SCROLL_PER_FRAME: f64 = 0.02;
 
@@ -2313,6 +2323,43 @@ pub const UV_SCROLL_PER_FRAME: f64 = 0.02;
 fn takes_uv_scroll(speed: [f64; 2]) -> bool {
     let [s, t] = speed;
     t > 0.0 && s.abs() <= 0.1 * t && (0.5..=2.0).contains(&(t / UV_SCROLL_PER_FRAME))
+}
+
+/// Which donor material a converted material copies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Copies {
+    /// `--material`
+    Material,
+    /// `--cutout-material`
+    Cutout,
+    /// `--scroll-material`, whose UV0 follows the model's one ShapeUVAnim scroll.
+    Scroll,
+}
+
+/// What the escalator treads copy. Every scrolling material copies the same donor: a second
+/// scrolling donor in the model (`Mt_GoalNeon_Cutout`, for the fountain water) turned the tread
+/// tops black in game and drew the water neon yellow, though no tread material changed.
+const TREADS_COPY: Copies = Copies::Scroll;
+
+/// The donor of a course material, from how fast the Wii scrolls its albedo (`None` when no SRT0
+/// moves it). Opaque textures that scroll close to the model's one scroll take it; cut-out ones
+/// stay still, since the only scrolling cutout donors found bring their own emission.
+fn course_donor(scroll_speed: Option<[f64; 2]>, is_cutout: bool) -> Copies {
+    match (scroll_speed.is_some_and(takes_uv_scroll), is_cutout) {
+        (_, true) => Copies::Cutout,
+        (true, false) => Copies::Scroll,
+        (false, false) => Copies::Material,
+    }
+}
+
+/// A scrolling donor must draw the albedo as it is: an `_a0` sampler and no emission (`_e0`),
+/// which tints the texture. `Mt_GoalNeon_Cutout` has an emission sampler and drew the fountain
+/// water neon yellow.
+fn check_scroll_donor(name: &str, samplers: &[String]) -> Result<()> {
+    if !samplers.iter().any(|s| s == "_a0") || samplers.iter().any(|s| s == "_e0") {
+        return Err(format!("scroll donor {name} must sample _a0 and have no _e0 emission; it has {samplers:?}").into());
+    }
+    Ok(())
 }
 
 /// A glass face that light and sight pass through: skylights and shop windows. Flat glass near

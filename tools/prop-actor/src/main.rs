@@ -58,8 +58,8 @@ const DASH_PANEL_LIFT: f32 = 0.06;
 const TREAD_SCROLL_PER_FRAME: f32 = convert::UV_SCROLL_PER_FRAME as f32;
 
 /// Scroll UV0 of the materials whose `drive_texcoord0_srt` is 7 (the escalator treads and the
-/// Wii's scrolling textures, copied from shipped scrolling materials) with a ShapeUVAnim
-/// extension. Other materials keep still UVs.
+/// Wii's opaque scrolling textures, all copied from one shipped scrolling material) with a
+/// ShapeUVAnim extension. Other materials keep still UVs.
 fn add_tread_scroll(root: &mut Byml) {
     let map = |pairs: Vec<(&str, Byml)>| Byml::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
     let ext = map(vec![
