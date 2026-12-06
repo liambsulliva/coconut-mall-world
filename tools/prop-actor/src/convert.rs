@@ -2,7 +2,7 @@
 
 use crate::bfres_writer::{self, Donor, Part};
 use crate::phive_writer::{self, CollisionTri};
-use crate::{bntx_writer, brres, kcl, kmp, sign, upscale};
+use crate::{bntx_writer, brres, kcl, kmp, offtrack, sign, upscale};
 use mkwtrack::byml::{self, Byml};
 use mkwtrack::io::{compress, read_file};
 use serde_json::json;
@@ -143,8 +143,12 @@ pub fn textures(args: &[String]) -> Result<()> {
                 (lifted, width, height) = mirror_double(&lifted, width, height, axes);
             }
             if wii_name == ESCALATOR_TEX {
-                imgs.push(tread_texture(&lifted, width, height));
+                imgs.push(band_texture(&lifted, width, height, ESCALATOR_TREAD_V, 64));
                 found.push((ESCALATOR_TREAD.to_string(), (source.clone(), false)));
+            }
+            if wii_name == PLANTER_TEX {
+                imgs.push(band_texture(&lifted, width, height, PLANTER_BOARD_V, 32));
+                found.push((PLANTER_BOARD.to_string(), (source.clone(), false)));
             }
             imgs.push(upscale::Image { rgba: lifted, width, height });
             found.push((wii_name, (source.clone(), tex.has_alpha)));
@@ -452,6 +456,8 @@ pub fn model(args: &[String]) -> Result<()> {
     // floor they stand on once every floor is known.
     let mut floor_tris: Vec<(String, String, [[f64; 3]; 3], [[f64; 2]; 3])> = vec![];
     let mut dash_tris: Vec<[[f64; 3]; 3]> = vec![];
+    // The wood boards framing every Wii boost strip (corners, UVs).
+    let mut board_tris: Vec<([[f64; 3]; 3], [[f64; 2]; 3])> = vec![];
     let mut shaft_materials: Vec<(String, f32)> = vec![];
     for m in &course.models {
         for (k, d) in m.draws.iter().enumerate() {
@@ -626,35 +632,9 @@ pub fn model(args: &[String]) -> Result<()> {
                 }
                 indices = rest.concat();
             }
-            // The Wii mall is single-sided, built to be seen from inside, and Mario Kart World's
-            // sun shadow pass culls the faces turned away from the sun, so roofs and walls let
-            // sunlight in. Roofs and walls get a reversed copy 2 cm behind them that blocks it.
-            // Floors face the sun already, and a copy right under them would shadow them.
             if !is_pool {
-                let mut back_ix = vec![];
-                for tri in indices.chunks_exact(3) {
-                    let [a, b, c] = [0, 1, 2].map(|k| positions[tri[k] as usize]);
-                    let n = face_normal(a, b, c);
-                    // A floor with another floor well below it is that floor's ceiling, and needs its
-                    // underside too.
-                    let centre = [0, 1, 2].map(|k| (a[k] + b[k] + c[k]) / 3.0);
-                    if n[1] >= 0.3 && !mat.double_sided && !light.has_floor_below(centre) {
-                        continue;
-                    }
-                    for k in [0, 2, 1] {
-                        let i = tri[k] as usize;
-                        let p = positions[i];
-                        back_ix.push(positions.len() as u32);
-                        positions.push([p[0] - 0.02 * n[0], p[1] - 0.02 * n[1], p[2] - 0.02 * n[2]]);
-                        let vn = normals[i];
-                        normals.push([-vn[0], -vn[1], -vn[2]]);
-                        uvs.push(uvs[i]);
-                        if let Some(lm) = &mut lightmap_uvs {
-                            lm.push(lm[i]);
-                        }
-                    }
-                }
-                indices.extend(back_ix);
+                let mut mesh = BackFaced { positions: &mut positions, normals: &mut normals, uvs: &mut uvs, lightmap_uvs: lightmap_uvs.as_mut(), indices: &mut indices };
+                add_back_faces(&mut mesh, mat.double_sided, |c| light.has_floor_below(c));
             }
 
             if is_pool {
@@ -687,8 +667,13 @@ pub fn model(args: &[String]) -> Result<()> {
                 for tri in indices.chunks_exact(3) {
                     let c = [0, 1, 2].map(|k| positions[tri[k] as usize]);
                     let uv = [0, 1, 2].map(|k| uvs[tri[k] as usize]);
-                    if face_normal(c[0], c[1], c[2])[1] > 0.9 && texel_squareness(c, uv, size) >= MIN_FLOOR_SQUARENESS {
+                    if face_normal(c[0], c[1], c[2])[1] <= 0.9 {
+                        continue;
+                    }
+                    if texel_squareness(c, uv, size) >= MIN_FLOOR_SQUARENESS {
                         floor_tris.push((t.to_string(), mix_tex.clone(), c, uv));
+                    } else if t == PLANTER_TEX && is_board(uv) {
+                        board_tris.push((c, uv));
                     }
                 }
             }
@@ -742,7 +727,14 @@ pub fn model(args: &[String]) -> Result<()> {
     let mut dressed: BTreeMap<(String, u8), Part> = BTreeMap::new();
     for tri in &dash_tris {
         let c = [0, 1, 2].map(|a| tri.iter().map(|p| p[a]).sum::<f64>() / 3.0);
-        let Some((tex, mix, fp, fuv)) = floor_under(&floor_tris, c) else { continue };
+        // A strip with no floor under it stands in its wood frame, so the frame's board covers
+        // what the dash panel leaves bare. Strips with neither take the nearest floor.
+        let dressing = match (floor_holding(&floor_tris, c), board_near(&board_tris, c)) {
+            (Some(f), _) => Some((f.0.clone(), f.1.clone(), tri.map(|p| floor_uv(f.2, f.3, p)))),
+            (None, Some((fp, fuv))) => Some((PLANTER_BOARD.to_string(), matte_mix.clone(), tri.map(|p| board_uv(fp, fuv, p)))),
+            (None, None) => floor_nearest(&floor_tris, c).map(|f| (f.0.clone(), f.1.clone(), tri.map(|p| floor_uv(f.2, f.3, p)))),
+        };
+        let Some((tex, mix, uvs)) = dressing else { continue };
         let class = light.class(c);
         let part = dressed.entry((tex.clone(), class)).or_insert_with(|| {
             let suffix = ["_out", "", "_halo", "_lit"][class as usize];
@@ -750,15 +742,15 @@ pub fn model(args: &[String]) -> Result<()> {
             let mut textures = BTreeMap::new();
             textures.insert("_n0".to_string(), flat_nrm.clone());
             textures.insert("mix0".to_string(), mix.clone());
-            textures.insert("_a0".to_string(), switch_tex_name(tex, ["Alb", "AlbWarm", "AlbHalo", "AlbLit"][class as usize]));
+            textures.insert("_a0".to_string(), switch_tex_name(&tex, ["Alb", "AlbWarm", "AlbHalo", "AlbLit"][class as usize]));
             Part { name: name.clone(), material: name, donor_material: material.clone(), textures, positions: vec![], normals: vec![], uvs: vec![], uv1: vec![], indices: vec![] }
         });
         let n = face_normal(tri[0], tri[1], tri[2]);
         let base = part.positions.len() as u32;
-        for p in tri {
+        for (p, uv) in tri.iter().zip(uvs) {
             part.positions.push(*p);
             part.normals.push(n);
-            part.uvs.push(floor_uv(fp, fuv, *p));
+            part.uvs.push(uv);
         }
         part.indices.extend([base, base + 1, base + 2]);
     }
@@ -963,14 +955,11 @@ pub fn model(args: &[String]) -> Result<()> {
                         uv1: vec![],
                         indices: vec![],
                     });
-                    let base = part.positions.len() as u32;
-                    part.positions.extend(obj.positions.iter().map(|p| {
+                    let at = |p: [f64; 3]| {
                         let v = rot([p[0] * gscale[0], p[1] * gscale[1], p[2] * gscale[2]]);
                         place([gpos[0] + v[0], gpos[1] + v[1], gpos[2] + v[2]])
-                    }));
-                    part.normals.extend(obj.normals.iter().map(|&n| turn(rot(n))));
-                    part.uvs.extend(uvs);
-                    part.indices.extend(obj.indices.iter().map(|i| i + base));
+                    };
+                    push_prop_draw(part, obj, uvs, mat.double_sided, at, |n| turn(rot(n)));
                 }
             }
         }
@@ -1126,9 +1115,36 @@ pub fn collision(args: &[String]) -> Result<()> {
     let mut item_walls: Vec<CollisionTri> = vec![];
     let fountains: Vec<_> = parsed_kmp.iter().flat_map(|k| k.rows("GOBJ")).filter(|r| r["id"][0] == 11.0).map(|r| kmp::vec3(r, "pos")).collect();
     let palms: Vec<_> = parsed_kmp.iter().flat_map(|k| k.rows("GOBJ")).filter(|r| r["id"][0] as u16 == PALM_GOBJ).map(|r| kmp::vec3(r, "pos")).collect();
-    let route = parsed_kmp.as_ref().map_or_else(Vec::new, enemy_route_samples);
+    let track = parsed_kmp.as_ref().map(|k| offtrack::Track::new(k, &kcl_tris));
+    let route = track.as_ref().map_or_else(Vec::new, |t| t.route().to_vec());
     let rescue = rescue_floors(&kcl_tris, &palms, &route);
-    let (mut n_rescue, mut n_open) = (0usize, 0usize);
+    // Floors cut along the edge of the track, where they reach past it: the pieces off it are
+    // rescue ground. The grass around the course is cut the same way.
+    let mut off_cache = std::collections::HashMap::new();
+    let solid_floor = |t: &kcl::Triangle| facing_up(&t.v) > 0.7 && matches!(kcl::classify(t.flag), Some(kcl::Surface::Road | kcl::Surface::OffRoad | kcl::Surface::Boost));
+    let mut pieces: std::collections::HashMap<usize, Vec<([[f64; 3]; 3], bool)>> = Default::default();
+    let mut ground: Vec<([f64; 4], bool)> = ground_rects(&kcl_tris).into_iter().map(|r| (r, false)).collect();
+    if let Some(tr) = &track {
+        for (i, t) in kcl_tris.iter().enumerate().filter(|(i, t)| !rescue.contains(i) && solid_floor(t)) {
+            let p = tr.split(t.v, &mut off_cache);
+            if p.iter().any(|q| q.1) {
+                pieces.insert(i, p);
+            }
+        }
+        ground = ground.into_iter().flat_map(|(r, _)| tr.split_rect(r, GROUND_Y, &mut off_cache)).collect();
+    }
+    let floors: Vec<([[f64; 3]; 3], bool)> = kcl_tris
+        .iter()
+        .enumerate()
+        .flat_map(|(i, t)| match pieces.get(&i) {
+            _ if rescue.contains(&i) => vec![(t.v, true)],
+            Some(p) => p.clone(),
+            None if solid_floor(t) => vec![(t.v, false)],
+            None => vec![],
+        })
+        .collect();
+    let landing = offtrack::Landing::new(&floors, &ground, GROUND_Y);
+    let (mut n_rescue, mut n_open, mut n_kept_level, mut n_kept_drop, mut n_kept_void) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for (i, t) in kcl_tris.iter().enumerate() {
         if rescue.contains(&i) {
             tris.push(CollisionTri { v: [place(t.v[0]), place(t.v[1]), place(t.v[2])], tag: 6 });
@@ -1136,10 +1152,17 @@ pub fn collision(args: &[String]) -> Result<()> {
             continue;
         }
         // With Lakitu waiting on the ground behind it, an invisible wall only stops tricks and
-        // shortcuts.
-        if t.flag & 0x1f == 0x0d && fences_rescue(t, &kcl_tris, &rescue) {
-            n_open += 1;
-            continue;
+        // shortcuts, so it stays only with track or nothing behind it.
+        if t.flag & 0x1f == 0x0d {
+            match offtrack::wall_behind(t, &landing) {
+                offtrack::Behind::Rescue => {
+                    n_open += 1;
+                    continue;
+                }
+                offtrack::Behind::Track { drop: true } => n_kept_drop += 1,
+                offtrack::Behind::Track { drop: false } => n_kept_level += 1,
+                offtrack::Behind::Nothing => n_kept_void += 1,
+            }
         }
         let basin = t.flag == 0x0042 && fountains.iter().any(|p| t.v.iter().all(|v|
             (v[0] - p[0]).hypot(v[2] - p[2]) * SCALE[0] < 15.0 && (v[1] - p[1]).abs() * SCALE[1] < 4.0
@@ -1183,14 +1206,23 @@ pub fn collision(args: &[String]) -> Result<()> {
                 start_floor_y = Some(start_floor_y.map_or(cy, |cur| cur.min(cy)));
             }
         }
+        if let Some(p) = pieces.get(&i) {
+            for (pv, off) in p {
+                tris.push(CollisionTri { v: pv.map(place), tag: if *off { 6 } else { tag } });
+                n_rescue += *off as usize;
+            }
+            continue;
+        }
         tris.push(CollisionTri { v, tag });
     }
-    let mut n_ground = 0usize;
-    for [x0, z0, x1, z1] in ground_rects(&kcl_tris) {
-        let [a, b, c, d] = [[x0, z0], [x0, z1], [x1, z1], [x1, z0]].map(|[x, z]| place([x, GROUND_Y, z]));
-        tris.push(CollisionTri { v: [a, b, c], tag: 1 });
-        tris.push(CollisionTri { v: [a, c, d], tag: 1 });
+    let (mut n_ground, mut n_ground_rescue) = (0usize, 0usize);
+    for ([x0, z0, x1, z1], off) in &ground {
+        let [a, b, c, d] = [[*x0, *z0], [*x0, *z1], [*x1, *z1], [*x1, *z0]].map(|[x, z]| place([x, GROUND_Y, z]));
+        let tag = if *off { 6 } else { 1 };
+        tris.push(CollisionTri { v: [a, b, c], tag });
+        tris.push(CollisionTri { v: [a, c, d], tag });
         n_ground += 2;
+        n_ground_rescue += 2 * *off as usize;
     }
     let (mut n_pole, mut n_pillars) = tag_pillars(&mut tris);
     // The Wii lets karts through some pillars (item-only walls); make them solid poles too.
@@ -1245,11 +1277,73 @@ pub fn collision(args: &[String]) -> Result<()> {
     let raw = phive_writer::build_bphsh(&donor_raw, &tris)?;
     write_maybe_zs(Path::new(out), &raw)?;
     println!(
-        "wrote {out}: {} tris (road={n_road} offroad={n_off} wall={n_wall} boost={n_boost} pole={n_pole} in {n_pillars} pillars, esc={n_esc} ground={n_ground} palms={n_palms} rescue={n_rescue} opened walls={n_open} skipped={n_skip}), {} bytes before zstd, start floor y={start_floor_y:?}",
+        "wrote {out}: {} tris (road={n_road} offroad={n_off} wall={n_wall} boost={n_boost} pole={n_pole} in {n_pillars} pillars, esc={n_esc} ground={n_ground} ({n_ground_rescue} rescue) palms={n_palms} rescue={n_rescue} opened walls={n_open} kept invisible walls={} ({n_kept_drop} over a drop to track, {n_kept_level} with track level behind, {n_kept_void} with nothing behind) skipped={n_skip}), {} bytes before zstd, start floor y={start_floor_y:?}",
         tris.len(),
+        n_kept_drop + n_kept_level + n_kept_void,
         raw.len()
     );
     Ok(())
+}
+
+/// Adds one draw of a Wii prop to `part`, with `at` moving each corner into place and `turn`
+/// each normal. The donor materials cull back faces, so a `double_sided` Wii material, such as
+/// the palm fronds and parasols the kart passes under, also gets each triangle reversed on its
+/// own corners with the normals flipped (the course's get theirs from `add_back_faces`). Seen from below, the fronds would otherwise draw only
+/// their drooping tips, floating apart from the tree.
+fn push_prop_draw(part: &mut Part, obj: &brres::Object, uvs: Vec<[f64; 2]>, double_sided: bool, at: impl Fn([f64; 3]) -> [f64; 3], turn: impl Fn([f64; 3]) -> [f64; 3]) {
+    let sides: &[bool] = if double_sided { &[false, true] } else { &[false] };
+    for &back in sides {
+        let base = part.positions.len() as u32;
+        part.positions.extend(obj.positions.iter().map(|&p| at(p)));
+        part.normals.extend(obj.normals.iter().map(|&n| if back { turn(n).map(|c| -c) } else { turn(n) }));
+        part.uvs.extend(uvs.iter().copied());
+        part.indices.extend(obj.indices.chunks_exact(3).flat_map(|t| if back { [t[0], t[2], t[1]] } else { [t[0], t[1], t[2]] }).map(|i| i + base));
+    }
+}
+
+/// A course mesh `add_back_faces` adds to, with the lightmap UVs that open-air faces take.
+struct BackFaced<'a> {
+    positions: &'a mut Vec<[f64; 3]>,
+    normals: &'a mut Vec<[f64; 3]>,
+    uvs: &'a mut Vec<[f64; 2]>,
+    lightmap_uvs: Option<&'a mut Vec<[f64; 2]>>,
+    indices: &'a mut Vec<u32>,
+}
+
+/// Gives course faces a reversed copy 2 cm behind them, with flipped normals. The Wii mall is
+/// single-sided, built to be seen from inside, and Mario Kart World's sun shadow pass culls the
+/// faces turned away from the sun, so roofs and walls would let sunlight in; their copies block
+/// it. Floors face the sun already and a copy under them would shadow them, so they get one only
+/// when `has_floor_below` says they are another floor's ceiling.
+///
+/// A `double_sided` material (Wii cull mode 0, such as `fence_m`, `shop2_m` and `water_m`)
+/// gets a copy of every face, floors too: that copy is the back face the Wii draws, as
+/// `push_prop_draw` gives the props theirs. It sits 2 cm back rather than on the face so it
+/// blocks the sun as well. Each view sees one of the two windings, so a translucent face doesn't
+/// draw twice over itself.
+fn add_back_faces(mesh: &mut BackFaced, double_sided: bool, has_floor_below: impl Fn([f64; 3]) -> bool) {
+    let mut back_ix = vec![];
+    for tri in mesh.indices.chunks_exact(3) {
+        let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[tri[k] as usize]);
+        let n = face_normal(a, b, c);
+        let centre = [0, 1, 2].map(|k| (a[k] + b[k] + c[k]) / 3.0);
+        if n[1] >= 0.3 && !double_sided && !has_floor_below(centre) {
+            continue;
+        }
+        for k in [0, 2, 1] {
+            let i = tri[k] as usize;
+            let p = mesh.positions[i];
+            back_ix.push(mesh.positions.len() as u32);
+            mesh.positions.push([p[0] - 0.02 * n[0], p[1] - 0.02 * n[1], p[2] - 0.02 * n[2]]);
+            let vn = mesh.normals[i];
+            mesh.normals.push([-vn[0], -vn[1], -vn[2]]);
+            mesh.uvs.push(mesh.uvs[i]);
+            if let Some(lm) = mesh.lightmap_uvs.as_mut() {
+                lm.push(lm[i]);
+            }
+        }
+    }
+    mesh.indices.extend(back_ix);
 }
 
 /// Collision for the palm at KMP `pos` and `scale`: an eight-sided tag-4 pole up its trunk.
@@ -1294,10 +1388,11 @@ fn height_at(t: &kcl::Triangle, x: f64, z: f64) -> Option<f64> {
 /// - item-road beds (type 0x09) that a palm stands in and that are raised 20-300 units above the
 ///   ground around them: the grass in the planters. The Wii uses item road for many surfaces
 ///   karts don't drive on, such as shelves, ledges and escalator thresholds, so a bed qualifies
-///   only with a palm in it.
+///   only with a palm in it, or with an invisible wall (type 0x0d) standing on its rim, as the
+///   Wii fences off the planters that have no palm.
 ///
-/// A face the enemy route passes over (any of `route`, within `ROUTE_RESCUE_CLEARANCE` in height)
-/// is never rescue ground.
+/// A face the route passes over (any of `route`, within `ROUTE_RESCUE_CLEARANCE` in height) is
+/// never rescue ground.
 fn rescue_floors(tris: &[kcl::Triangle], palms: &[[f64; 3]], route: &[[f64; 3]]) -> std::collections::HashSet<usize> {
     let fall: Vec<kcl::Triangle> = tris.iter().filter(|t| t.flag & 0x1f == 0x10).copied().collect();
     let centre = |t: &kcl::Triangle| [0, 1, 2].map(|a| (t.v[0][a] + t.v[1][a] + t.v[2][a]) / 3.0);
@@ -1343,8 +1438,13 @@ fn rescue_floors(tris: &[kcl::Triangle], palms: &[[f64; 3]], route: &[[f64; 3]])
         let r = root(&mut parent, k);
         patches.entry(r).or_default().push(beds[k]);
     }
+    let walls: Vec<&kcl::Triangle> = tris.iter().filter(|t| t.flag & 0x1f == 0x0d).collect();
     for patch in patches.values() {
         let has_palm = palms.iter().any(|p| patch.iter().any(|&i| height_at(&tris[i], p[0], p[2]).is_some()));
+        let rimmed = walls.iter().any(|w| {
+            let foot = w.v.iter().map(|v| v[1]).fold(f64::MAX, f64::min);
+            w.v.iter().filter(|v| v[1] < foot + 1.0).any(|v| patch.iter().any(|&i| near_face(&tris[i], *v, RIM_REACH)))
+        });
         // The highest other floor under each face's centre, within 300 units.
         let raised = patch
             .iter()
@@ -1359,7 +1459,7 @@ fn rescue_floors(tris: &[kcl::Triangle], palms: &[[f64; 3]], route: &[[f64; 3]])
                 below.is_some_and(|y| (20.0..=300.0).contains(&(c[1] - y)))
             })
             .count();
-        if has_palm && raised * 2 > patch.len() {
+        if (has_palm || rimmed) && raised * 2 > patch.len() {
             out.extend(patch.iter().copied());
         }
     }
@@ -1367,61 +1467,31 @@ fn rescue_floors(tris: &[kcl::Triangle], palms: &[[f64; 3]], route: &[[f64; 3]])
     out
 }
 
-/// How far above or below the enemy route a floor it passes over still counts as the route's
+/// How far an invisible wall's foot may sit from a bed, in plan and in height, to stand on its
+/// rim, in Wii units.
+const RIM_REACH: f64 = 80.0;
+
+/// Whether `p` lies within `reach` of triangle `t`: in plan, and in height within its span.
+fn near_face(t: &kcl::Triangle, p: [f64; 3], reach: f64) -> bool {
+    let (lo, hi) = t.v.iter().fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(v[1]), h.max(v[1])));
+    if p[1] < lo - reach || p[1] > hi + reach {
+        return false;
+    }
+    if height_at(t, p[0], p[2]).is_some() {
+        return true;
+    }
+    (0..3).any(|k| {
+        let (a, b) = (t.v[k], t.v[(k + 1) % 3]);
+        let (dx, dz) = (b[0] - a[0], b[2] - a[2]);
+        let s = (((p[0] - a[0]) * dx + (p[2] - a[2]) * dz) / (dx * dx + dz * dz).max(1e-12)).clamp(0.0, 1.0);
+        (a[0] + s * dx - p[0]).hypot(a[2] + s * dz - p[2]) <= reach
+    })
+}
+
+/// How far above or below the route a floor it passes over still counts as the route's
 /// floor, in Wii units.
 const ROUTE_RESCUE_CLEARANCE: f64 = 600.0;
 
-/// Points every 200 Wii units along the KMP enemy route (`ENPT` in `ENPH` groups, each group
-/// joined to the groups after it).
-fn enemy_route_samples(k: &kmp::Kmp) -> Vec<[f64; 3]> {
-    let pts: Vec<[f64; 3]> = k.rows("ENPT").iter().map(|r| kmp::vec3(r, "pos")).collect();
-    let groups = k.rows("ENPH");
-    let mut segs: Vec<([f64; 3], [f64; 3])> = vec![];
-    for g in groups {
-        let (s, n) = (g["start"][0] as usize, g["length"][0] as usize);
-        for i in s..(s + n).min(pts.len()).saturating_sub(1) {
-            segs.push((pts[i], pts[i + 1]));
-        }
-        let Some(&last) = pts.get(s + n - 1) else { continue };
-        for &nx in &g["next"] {
-            if let Some(&first) = groups.get(nx as usize).and_then(|h| pts.get(h["start"][0] as usize)) {
-                segs.push((last, first));
-            }
-        }
-    }
-    segs.into_iter()
-        .flat_map(|(a, b)| {
-            let steps = ((0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt() / 200.0).ceil().max(1.0) as usize;
-            (0..=steps).map(move |s| {
-                let t = s as f64 / steps as f64;
-                [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k]))
-            })
-        })
-        .collect()
-}
-
-/// Whether invisible wall `t` only fences off rescue ground: 150 units out from it on either
-/// side, the highest floor at or below its foot is rescue ground.
-fn fences_rescue(t: &kcl::Triangle, tris: &[kcl::Triangle], rescue: &std::collections::HashSet<usize>) -> bool {
-    let [a, b, c] = t.v;
-    let (e1, e2) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
-    let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[0] * e2[1] - e1[1] * e2[0]];
-    let len = n[0].hypot(n[1]);
-    if len < 1e-9 {
-        return false;
-    }
-    let mid = [(a[0] + b[0] + c[0]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
-    let foot = a[1].min(b[1]).min(c[1]) + 50.0;
-    [1.0, -1.0].iter().any(|s| {
-        let (x, z) = (mid[0] + s * 150.0 * n[0] / len, mid[1] + s * 150.0 * n[1] / len);
-        tris.iter()
-            .enumerate()
-            .filter(|(i, u)| facing_up(&u.v) > 0.7 && (rescue.contains(i) || matches!(kcl::classify(u.flag), Some(kcl::Surface::Road | kcl::Surface::OffRoad | kcl::Surface::Boost))))
-            .filter_map(|(i, u)| height_at(u, x, z).filter(|&y| y <= foot).map(|y| (i, y)))
-            .max_by(|p, q| p.1.total_cmp(&q.1))
-            .is_some_and(|(i, _)| rescue.contains(&i))
-    })
-}
 
 /// Retag free-standing pillars and poles (walls whose connected upright faces stay within a
 /// narrow footprint) as tag 4, so a jump into one bounces the kart off with a trick. Returns the
@@ -1620,6 +1690,34 @@ mod tests {
     }
 
     #[test]
+    fn boost_strips_without_a_floor_take_their_wood_frame() {
+        // A frame board along X whose atlas band runs from T 1.067 at z 0 to 1.134 at z 1.
+        let frame = ([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 1.0]], [[2.0, 1.067], [3.0, 1.067], [2.0, 1.134]]);
+        assert!(is_board(frame.1));
+        assert!(!is_board([[2.0, 0.2], [3.0, 0.2], [2.0, 0.3]]));
+        // A strip face 3 m inside the frame finds it; one 20 m away does not.
+        assert!(board_near(&[frame], [5.0, 0.0, 4.0]).is_some());
+        assert!(board_near(&[frame], [5.0, 0.0, 24.0]).is_none());
+        // The board texture's T counts boards across: one per metre here, as wide as the frame.
+        let [u, v] = board_uv(frame.0, frame.1, [5.0, 0.0, 3.5]);
+        assert!((u - 2.5).abs() < 1e-9 && (v - 3.5).abs() < 1e-9);
+        // A floor under the strip still wins, and the nearest floor is the last resort.
+        let floor: FloorTri = ("sh_road".into(), "Matte".into(), [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 0.0, 20.0]], [[0.0; 2]; 3]);
+        assert!(floor_holding(&[floor.clone()], [1.0, 0.1, 1.0]).is_some());
+        assert!(floor_holding(&[floor.clone()], [30.0, 0.1, 30.0]).is_none());
+        assert!(floor_nearest(&[floor], [30.0, 0.1, 30.0]).is_some());
+    }
+
+    #[test]
+    fn band_texture_repeats_one_band() {
+        // Rows 0-3 red, 4-7 green, 8-15 blue; the band of rows 4-8 comes out all green.
+        let rgba: Vec<u8> = (0..16).flat_map(|y| if y < 4 { [255, 0, 0, 255] } else if y < 8 { [0, 255, 0, 255] } else { [0, 0, 255, 255] }).collect();
+        let out = band_texture(&rgba, 1, 16, [4.5 / 16.0, 7.5 / 16.0], 4);
+        assert_eq!(out.height, 4);
+        assert!(out.rgba.chunks_exact(4).all(|p| p == [0, 255, 0, 255]));
+    }
+
+    #[test]
     fn only_scrolls_near_the_models_one_scroll_take_it() {
         // The fountain water: one repeat along T every 64 frames.
         assert!(takes_uv_scroll([0.0, 1.0 / 64.0]));
@@ -1723,6 +1821,44 @@ mod tests {
         assert_eq!(rescue_floors(&tris, &[], &[[100.0, 2000.0, 800.0]]).len(), 2);
     }
 
+    /// Two floor triangles covering the square from (x0, z0) to (x1, z1) at height `y`.
+    fn floor_square(x0: f64, z0: f64, x1: f64, z1: f64, y: f64, flag: u16) -> [kcl::Triangle; 2] {
+        let c = [[x0, y, z0], [x0, y, z1], [x1, y, z1], [x1, y, z0]];
+        [kcl::Triangle { v: [c[0], c[1], c[2]], flag }, kcl::Triangle { v: [c[0], c[2], c[3]], flag }]
+    }
+
+    #[test]
+    fn planters_fenced_by_invisible_walls_are_rescue() {
+        // A planter bed raised 100 over the road, with no palm in it.
+        let mut tris: Vec<kcl::Triangle> = floor_square(0.0, 0.0, 3000.0, 3000.0, 0.0, 0x00).into_iter().chain(floor_square(1000.0, 1000.0, 2000.0, 2000.0, 100.0, 0x09)).collect();
+        assert!(rescue_floors(&tris, &[], &[]).is_empty());
+        // An invisible wall standing on its rim.
+        tris.push(kcl::Triangle { v: [[1000.0, 100.0, 1000.0], [1000.0, 100.0, 2000.0], [1000.0, 600.0, 1500.0]], flag: 0x0d });
+        let mut beds: Vec<usize> = rescue_floors(&tris, &[], &[]).into_iter().collect();
+        beds.sort();
+        assert_eq!(beds, [2, 3]);
+    }
+
+    #[test]
+    fn invisible_walls_stay_only_without_rescue_ground_behind() {
+        // A wall along x = 0 standing on y = 0.
+        let wall = kcl::Triangle { v: [[0.0, 0.0, -500.0], [0.0, 0.0, 500.0], [0.0, 400.0, 0.0]], flag: 0x0d };
+        let side = |x0: f64, rescue: bool| floor_square(x0, -1000.0, x0 + 1000.0, 1000.0, 0.0, 0).map(|t| (t.v, rescue));
+        let track_and_rescue: Vec<_> = side(-1000.0, false).into_iter().chain(side(0.0, true)).collect();
+        let behind = |floors: &[([[f64; 3]; 3], bool)], ground: &[([f64; 4], bool)], t: &kcl::Triangle| offtrack::wall_behind(t, &offtrack::Landing::new(floors, ground, GROUND_Y));
+        assert!(matches!(behind(&track_and_rescue, &[], &wall), offtrack::Behind::Rescue));
+        let track_both: Vec<_> = side(-1000.0, false).into_iter().chain(side(0.0, false)).collect();
+        assert!(matches!(behind(&track_both, &[], &wall), offtrack::Behind::Track { drop: false }));
+        // Over a drop with no floor, the grass below counts when it is rescue ground.
+        let high = kcl::Triangle { v: wall.v.map(|v| [v[0], v[1] + 2000.0, v[2]]), flag: 0x0d };
+        assert!(matches!(behind(&[], &[], &high), offtrack::Behind::Nothing));
+        assert!(matches!(behind(&[], &[([-2000.0, -2000.0, 2000.0, 2000.0], true)], &high), offtrack::Behind::Rescue));
+        // Standing high over track on both sides, it is level; on a balcony over track below, a drop.
+        assert!(matches!(behind(&track_both, &[], &high), offtrack::Behind::Track { drop: false }));
+        let balcony: Vec<_> = floor_square(-1000.0, -1000.0, 0.0, 1000.0, 2000.0, 0).map(|t| (t.v, false)).into_iter().chain(side(0.0, false)).collect();
+        assert!(matches!(behind(&balcony, &[], &high), offtrack::Behind::Track { drop: true }));
+    }
+
     #[test]
     fn sloped_walls_are_told_apart() {
         let vertical = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
@@ -1784,6 +1920,117 @@ mod tests {
         assert_eq!(switch_tex_name("a b\u{FFFD}", "Msk"), "Stage_CoconutMall_a_b__Msk");
     }
 
+    fn empty_part() -> Part {
+        Part { name: "p".into(), material: "p".into(), donor_material: "d".into(), textures: BTreeMap::new(), positions: vec![], normals: vec![], uvs: vec![], uv1: vec![], indices: vec![] }
+    }
+
+    /// Upward component of each triangle's winding normal in `part`.
+    fn facing_ys(part: &Part) -> Vec<f64> {
+        part.indices
+            .chunks_exact(3)
+            .map(|t| {
+                let [a, b, c] = [0, 1, 2].map(|k| part.positions[t[k] as usize]);
+                let (e1, e2) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+                e1[2] * e2[0] - e1[0] * e2[2]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn double_sided_props_draw_their_back_faces() {
+        let obj = brres::Object {
+            name: "o".into(),
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            normals: vec![[0.0, 1.0, 0.0]; 3],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            uv1: vec![],
+            has_uv1: false,
+            indices: vec![0, 1, 2],
+        };
+        let mut one = empty_part();
+        push_prop_draw(&mut one, &obj, obj.uvs.clone(), false, |p| p, |n| n);
+        assert_eq!((one.positions.len(), one.indices.len()), (3, 3));
+        let mut both = empty_part();
+        push_prop_draw(&mut both, &obj, obj.uvs.clone(), true, |p| p, |n| n);
+        assert_eq!((both.positions.len(), both.uvs.len(), both.indices.len()), (6, 6, 6));
+        let ys = facing_ys(&both);
+        assert!(ys[0] * ys[1] < 0.0, "the copy faces the other way: {ys:?}");
+        assert_eq!(both.normals[3], [0.0, -1.0, 0.0]);
+    }
+
+    /// For each face of `indices` among the first `orig` corners' faces: whether a face with its
+    /// centre within 3 cm faces the other way.
+    fn reversed_twins(positions: &[[f64; 3]], indices: &[u32], orig: usize) -> Vec<bool> {
+        let faces: Vec<([f64; 3], [f64; 3])> = indices
+            .chunks_exact(3)
+            .map(|t| {
+                let [a, b, c] = [0, 1, 2].map(|k| positions[t[k] as usize]);
+                ([0, 1, 2].map(|k| (a[k] + b[k] + c[k]) / 3.0), face_normal(a, b, c))
+            })
+            .collect();
+        faces[..orig / 3]
+            .iter()
+            .map(|(c, n)| faces.iter().any(|(c2, n2)| (0..3).map(|k| (c[k] - c2[k]).powi(2)).sum::<f64>() < 0.03f64.powi(2) && (0..3).map(|k| n[k] * n2[k]).sum::<f64>() < -0.9))
+            .collect()
+    }
+
+    #[test]
+    fn cull_off_floors_get_back_faces_and_plain_floors_do_not() {
+        let floor = || (vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0]; 3], vec![[0.0, 0.0]; 3], vec![0u32, 1, 2]);
+        for (double_sided, faces) in [(false, 3), (true, 6)] {
+            let (mut positions, mut normals, mut uvs, mut indices) = floor();
+            let mut lightmap = vec![[0.5, 0.5]; 3];
+            add_back_faces(&mut BackFaced { positions: &mut positions, normals: &mut normals, uvs: &mut uvs, lightmap_uvs: Some(&mut lightmap), indices: &mut indices }, double_sided, |_| false);
+            assert_eq!((indices.len(), positions.len(), normals.len(), uvs.len(), lightmap.len()), (faces, faces, faces, faces, faces), "double_sided {double_sided}");
+        }
+    }
+
+    #[test]
+    fn cull_off_course_materials_draw_both_windings() {
+        let Some(dir) = wii_course_dir() else { return };
+        let course = brres::load(&fs::read(dir.join("course_model.brres")).unwrap()).unwrap();
+        let mut checked = vec![];
+        for m in &course.models {
+            for d in &m.draws {
+                let (obj, mat) = (&m.objects[d.obj_id as usize], &m.materials[d.mat_id as usize]);
+                // The skylight shafts (`spot_m`) draw both windings of each band themselves.
+                if !mat.double_sided || mat.name == "spot_m" || obj.indices.is_empty() {
+                    continue;
+                }
+                let (mut positions, mut normals, mut uvs, mut indices) = (obj.positions.clone(), obj.normals.clone(), obj.uvs.clone(), obj.indices.clone());
+                let orig = indices.len();
+                // Nothing below: an open floor only keeps its underside for its cull mode.
+                add_back_faces(&mut BackFaced { positions: &mut positions, normals: &mut normals, uvs: &mut uvs, lightmap_uvs: None, indices: &mut indices }, mat.double_sided, |_| false);
+                let twins = reversed_twins(&positions, &indices, orig);
+                let missing = twins.iter().filter(|&&t| !t).count();
+                assert_eq!(missing, 0, "{}: {missing} of {} faces have no reversed twin", mat.name, twins.len());
+                checked.push(mat.name.clone());
+            }
+        }
+        checked.sort();
+        checked.dedup();
+        assert_eq!(checked, ["fence_m", "shop2_m", "water_m"]);
+    }
+
+    #[test]
+    fn palm_fronds_and_parasols_show_from_below() {
+        let Some(dir) = wii_course_dir() else { return };
+        for (file, model) in [("PalmTree.brres", "PalmTree"), ("parasol.brres", "parasol")] {
+            let a = brres::load(&fs::read(dir.join(file)).unwrap()).unwrap();
+            let m = a.models.iter().find(|m| m.name == model).unwrap();
+            for d in &m.draws {
+                let (obj, mat) = (&m.objects[d.obj_id as usize], &m.materials[d.mat_id as usize]);
+                assert!(mat.double_sided, "{model}: the Wii draws {} from both sides", mat.name);
+                let mut part = empty_part();
+                push_prop_draw(&mut part, obj, obj.uvs.clone(), mat.double_sided, |p| p, |n| n);
+                let ys = facing_ys(&part);
+                let (up, down) = (ys.iter().filter(|&&y| y > 0.0).count(), ys.iter().filter(|&&y| y < 0.0).count());
+                assert_eq!(up, down, "{model}: every face turned up has a twin turned down");
+                assert_eq!(part.indices.len(), 2 * obj.indices.len());
+            }
+        }
+    }
+
     #[test]
     fn palm_trunks_are_tag_4_poles_up_the_trunk() {
         let place = |p: [f64; 3]| p.map(|x| x * SCALE[0]);
@@ -1832,10 +2079,23 @@ mod tests {
         let tris = kcl::parse(&fs::read(dir.join("course.kcl")).unwrap()).unwrap();
         let k = kmp::parse(&fs::read(dir.join("course.kmp")).unwrap()).unwrap();
         let palms: Vec<_> = k.rows("GOBJ").iter().filter(|r| r["id"][0] as u16 == PALM_GOBJ).map(|r| kmp::vec3(r, "pos")).collect();
-        let rescue = rescue_floors(&tris, &palms, &enemy_route_samples(&k));
-        // Rescue faces a kart at `p` drives on: from 600 units under it to just above.
+        let track = offtrack::Track::new(&k, &tris);
+        let rescue = rescue_floors(&tris, &palms, track.route());
+        // The floor pieces off the track are rescue ground too.
+        let mut cache = std::collections::HashMap::new();
+        let off: Vec<kcl::Triangle> = tris
+            .iter()
+            .filter(|t| facing_up(&t.v) > 0.7 && matches!(kcl::classify(t.flag), Some(kcl::Surface::Road | kcl::Surface::OffRoad | kcl::Surface::Boost)))
+            .flat_map(|t| track.split(t.v, &mut cache))
+            .filter(|p| p.1)
+            .map(|p| kcl::Triangle { v: p.0, flag: 0 })
+            .collect();
+        // Rescue faces and off-track pieces a kart at `p` drives on: from 600 units under it to
+        // just above.
+        let drives_on = |t: &kcl::Triangle, p: [f64; 3]| height_at(t, p[0], p[2]).is_some_and(|y| y > p[1] - 600.0 && y < p[1] + 50.0);
         let under = |p: [f64; 3]| -> Vec<usize> {
-            rescue.iter().copied().filter(|&i| height_at(&tris[i], p[0], p[2]).is_some_and(|y| y > p[1] - 600.0 && y < p[1] + 50.0)).collect()
+            let faces = rescue.iter().copied().filter(|&i| drives_on(&tris[i], p));
+            faces.chain((0..off.len()).filter(|&i| drives_on(&off[i], p)).map(|i| tris.len() + i)).collect()
         };
 
         // The main road from the start to the first fountain: enemy route groups from the first,
@@ -1867,7 +2127,8 @@ mod tests {
             }
         }
 
-        // The first shortcut tunnel: the checkpoint group off the main loop, on the lowest floor.
+        // The first shortcut tunnel: the checkpoint group off the main loop, on the floor nearest
+        // the route there (the ground floor runs under it).
         let (ckph, ckpt) = (k.rows("CKPH"), k.rows("CKPT"));
         let mut main = vec![0usize];
         while let Some(&nx) = ckph[*main.last().unwrap()]["next"].first().filter(|&&n| n != 255.0 && n != 0.0) {
@@ -1880,11 +2141,13 @@ mod tests {
             for c in &ckpt[s..s + n] {
                 let (l, r) = (&c["left"], &c["right"]);
                 let (x, z) = ((l[0] + r[0]) / 2.0, (l[1] + r[1]) / 2.0);
+                let route_y = track.route().iter().min_by(|a, b| (a[0] - x).hypot(a[2] - z).total_cmp(&(b[0] - x).hypot(b[2] - z))).map_or(0.0, |r| r[1]);
                 let floor = tris
                     .iter()
                     .filter(|t| facing_up(&t.v) > 0.7 && matches!(kcl::classify(t.flag), Some(kcl::Surface::Road | kcl::Surface::OffRoad | kcl::Surface::Boost)))
                     .filter_map(|t| height_at(t, x, z))
-                    .fold(f64::MAX, f64::min);
+                    .min_by(|a, b| (a - route_y).abs().total_cmp(&(b - route_y).abs()))
+                    .unwrap_or(f64::MAX);
                 assert!(floor < f64::MAX, "no floor under tunnel checkpoint at ({x:.0}, {z:.0})");
                 assert!(under([x, floor, z]).is_empty(), "Rescue in the shortcut tunnel at ({x:.0}, {floor:.0}, {z:.0})");
             }
@@ -2097,11 +2360,11 @@ fn face_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
     if l < 1e-12 { [0.0; 3] } else { n.map(|v| v / l) }
 }
 
-/// The floor face under `c`: the one whose XZ outline holds it, closest below it within 2 m, or
-/// failing that the one with the nearest centre, counting height four times over. The big Wii
-/// rainbow pads on the ramps have no floor under them and only gold frames around them, so the
-/// nearest plain floor can be 20 to 40 m away.
-fn floor_under(floors: &[(String, String, [[f64; 3]; 3], [[f64; 2]; 3])], c: [f64; 3]) -> Option<(&String, &String, [[f64; 3]; 3], [[f64; 2]; 3])> {
+/// A floor face: texture, Mix map, corners and UVs.
+type FloorTri = (String, String, [[f64; 3]; 3], [[f64; 2]; 3]);
+
+/// The floor face under `c`: the one whose XZ outline holds it, closest below it within 2 m.
+fn floor_holding(floors: &[FloorTri], c: [f64; 3]) -> Option<&FloorTri> {
     let bary = |t: &[[f64; 3]; 3]| {
         let (a, b, d) = (t[0], t[1], t[2]);
         let den = (b[2] - d[2]) * (a[0] - d[0]) + (d[0] - b[0]) * (a[2] - d[2]);
@@ -2112,7 +2375,7 @@ fn floor_under(floors: &[(String, String, [[f64; 3]; 3], [[f64; 2]; 3])], c: [f6
         let l1 = ((d[2] - a[2]) * (c[0] - d[0]) + (a[0] - d[0]) * (c[2] - d[2])) / den;
         Some([l0, l1, 1.0 - l0 - l1])
     };
-    let inside = floors
+    floors
         .iter()
         .filter_map(|f| {
             let l = bary(&f.2)?;
@@ -2123,15 +2386,34 @@ fn floor_under(floors: &[(String, String, [[f64; 3]; 3], [[f64; 2]; 3])], c: [f6
             (y <= c[1] + 0.5 && y >= c[1] - 2.0).then_some((c[1] - y, f))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, f)| f);
-    let f = inside.or_else(|| {
-        let d = |f: &&(String, String, [[f64; 3]; 3], [[f64; 2]; 3])| {
-            let m = [0, 1, 2].map(|a| f.2.iter().map(|p| p[a]).sum::<f64>() / 3.0);
-            (m[0] - c[0]).powi(2) + (m[2] - c[2]).powi(2) + (4.0 * (m[1] - c[1])).powi(2)
-        };
-        floors.iter().min_by(|a, b| d(a).total_cmp(&d(b)))
-    })?;
-    Some((&f.0, &f.1, f.2, f.3))
+        .map(|(_, f)| f)
+}
+
+/// The floor face with the centre nearest `c`, counting height four times over.
+fn floor_nearest(floors: &[FloorTri], c: [f64; 3]) -> Option<&FloorTri> {
+    let d = |f: &&FloorTri| {
+        let m = [0, 1, 2].map(|a| f.2.iter().map(|p| p[a]).sum::<f64>() / 3.0);
+        (m[0] - c[0]).powi(2) + (m[2] - c[2]).powi(2) + (4.0 * (m[1] - c[1])).powi(2)
+    };
+    floors.iter().min_by(|a, b| d(a).total_cmp(&d(b)))
+}
+
+/// The wood frame face nearest `c` within `BOARD_REACH`: across the ground to the face's
+/// outline, with height counted four times over.
+fn board_near(boards: &[([[f64; 3]; 3], [[f64; 2]; 3])], c: [f64; 3]) -> Option<([[f64; 3]; 3], [[f64; 2]; 3])> {
+    let seg = |a: [f64; 3], b: [f64; 3]| {
+        let (dx, dz) = (b[0] - a[0], b[2] - a[2]);
+        let t = (((c[0] - a[0]) * dx + (c[2] - a[2]) * dz) / (dx * dx + dz * dz).max(1e-12)).clamp(0.0, 1.0);
+        (a[0] + t * dx - c[0]).hypot(a[2] + t * dz - c[2])
+    };
+    let d = |v: &[[f64; 3]; 3]| {
+        let side = |a: [f64; 3], b: [f64; 3]| (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]);
+        let s = [side(v[0], v[1]), side(v[1], v[2]), side(v[2], v[0])];
+        let across = if s.iter().all(|&x| x >= 0.0) || s.iter().all(|&x| x <= 0.0) { 0.0 } else { (0..3).map(|e| seg(v[e], v[(e + 1) % 3])).fold(f64::MAX, f64::min) };
+        let y = (v[0][1] + v[1][1] + v[2][1]) / 3.0;
+        across.hypot(4.0 * (y - c[1]))
+    };
+    boards.iter().map(|b| (d(&b.0), b)).filter(|(x, _)| *x <= BOARD_REACH).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, b)| *b)
 }
 
 /// Least over most texels per metre in the XZ mapping `floor_uv` takes from a floor face, for a
@@ -2151,6 +2433,20 @@ fn texel_squareness(fp: [[f64; 3]; 3], fuv: [[f64; 2]; 3], size: [f64; 2]) -> f6
     let disc = (sq * sq / 4.0 - det * det).max(0.0).sqrt();
     let (most, least) = ((sq / 2.0 + disc).sqrt(), (sq / 2.0 - disc).max(0.0).sqrt());
     if most < 1e-12 { 0.0 } else { least / most }
+}
+
+/// `p`'s UV in the board texture (`PLANTER_BOARD`), from a wood frame face's mapping: S runs
+/// along the board as in the atlas, and T counts boards across, one per `PLANTER_BOARD_V` band.
+fn board_uv(fp: [[f64; 3]; 3], fuv: [[f64; 2]; 3], p: [f64; 3]) -> [f64; 2] {
+    let [u, v] = floor_uv(fp, fuv, p);
+    let base = fuv.iter().map(|q| q[1]).fold(f64::MAX, f64::min).floor();
+    [u, (v - base - PLANTER_BOARD_V[0]) / (PLANTER_BOARD_V[1] - PLANTER_BOARD_V[0])]
+}
+
+/// Whether a face of `PLANTER_TEX` samples only its board band.
+fn is_board(uv: [[f64; 2]; 3]) -> bool {
+    let base = uv.iter().map(|q| q[1]).fold(f64::MAX, f64::min).floor();
+    uv.iter().all(|q| (PLANTER_BOARD_V[0] - 0.005..=PLANTER_BOARD_V[1] + 0.005).contains(&(q[1] - base)))
 }
 
 /// `p`'s UV in the plane mapping that a floor face's corners `fp` give their UVs `fuv`, by X and Z.
@@ -2432,11 +2728,18 @@ const ESCALATOR_TREAD_V: [f64; 2] = [0.02, 0.67];
 /// The one-step tread texture `textures` cuts from `ESCALATOR_TEX` for the scrolling treads.
 const ESCALATOR_TREAD: &str = "sh_escalator_tread";
 
-/// The tread rows of the escalator texture, resampled to a power-of-two height so they repeat
-/// as one step.
-fn tread_texture(rgba: &[u8], w: usize, h: usize) -> upscale::Image {
-    let out_h = 64;
-    let [v0, v1] = ESCALATOR_TREAD_V;
+/// The atlas holding the wood boards that frame every Wii boost strip, the band of it (fractions
+/// of its height) the frames sample, and the one-board texture `textures` cuts from that band.
+const PLANTER_TEX: &str = "sh_decoration2";
+const PLANTER_BOARD_V: [f64; 2] = [0.067, 0.134];
+const PLANTER_BOARD: &str = "sh_decoration2_board";
+/// How far a boost strip face's centre can be from its wood frame, in metres.
+const BOARD_REACH: f64 = 15.0;
+
+/// The rows of a texture between `v` (fractions of its height), resampled to `out_h`, a power
+/// of two, so they repeat on their own: one escalator step, or one planter board.
+fn band_texture(rgba: &[u8], w: usize, h: usize, v: [f64; 2], out_h: usize) -> upscale::Image {
+    let [v0, v1] = v;
     let mut out = vec![0u8; w * out_h * 4];
     for y in 0..out_h {
         let sy = (v0 + (v1 - v0) * (y as f64 + 0.5) / out_h as f64) * h as f64 - 0.5;

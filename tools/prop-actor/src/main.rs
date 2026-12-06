@@ -20,6 +20,7 @@ mod kmp;
 mod le;
 mod mals;
 mod minimap;
+mod offtrack;
 mod phive_writer;
 mod resdic;
 mod sarc;
