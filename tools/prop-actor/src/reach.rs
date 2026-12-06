@@ -249,6 +249,11 @@ impl Reach {
         best
     }
 
+    /// Whether a kart on the route drives onto face `i`, dropping off any height on the way.
+    pub fn reached(&self, i: usize) -> bool {
+        self.of_face.get(&i).is_some_and(|&n| self.reached[n])
+    }
+
     /// Whether face `i` is a floor a kart drives on.
     pub fn is_floor(&self, i: usize) -> bool {
         self.of_face.contains_key(&i)

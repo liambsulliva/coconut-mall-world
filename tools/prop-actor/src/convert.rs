@@ -1442,7 +1442,7 @@ fn build_collision(args: &[String]) -> Result<Walls> {
             let reach = reach::Reach::new(&kcl_tris, r, |i| !cut.contains(&i) && solid_floor(&kcl_tris[i]), |p, q| b.walled(p, q).is_some());
             let mut strays = reach.strays(r);
             strays.retain(|i, _| !dividers.contains(i));
-            let lost = clearance.as_ref().map_or_else(Default::default, |c| lost_floors(&kcl_tris, rescue.iter().chain(&to_cut).copied(), c, &reach, r));
+            let lost = clearance.as_ref().map_or_else(Default::default, |c| lost_floors(&kcl_tris, rescue.iter().chain(&to_cut).copied(), c, &reach, r, |p| b.is_off_past_rails(p)));
             // Where a floor behind a chevron drives back to the route with the chevron walls still
             // standing: a plaza open round the chevron row joins nearby, while a walled corridor
             // sealed by the chevrons only joins far round the lap.
@@ -1477,7 +1477,7 @@ fn build_collision(args: &[String]) -> Result<Walls> {
         lost.len(),
         dividers.len()
     );
-    let whole = |i: usize| strays.get(&i) == Some(&reach::Stray::Pit) || lost.get(&i) == Some(&Lost::Pit);
+    let whole = |i: usize| strays.get(&i) == Some(&reach::Stray::Pit) || matches!(lost.get(&i), Some(Lost::Pit | Lost::Apart));
     let shortcut = |i: usize| strays.get(&i) == Some(&reach::Stray::Shortcut);
     // Pickup floors cut where they reach into a rail's clearance: the pieces inside (true) keep
     // the floor they were, unless they lie off the route or the floor doesn't carry on from the
@@ -1872,20 +1872,24 @@ fn build_collision(args: &[String]) -> Result<Walls> {
                     None => [[SKIN_NUDGE, 0.0], [-SKIN_NUDGE, 0.0], [0.0, SKIN_NUDGE], [0.0, -SKIN_NUDGE]].iter().any(|d| tag_under([w[0] + d[0], w[1], w[2] + d[1]]) == Some(6)),
                 }
             };
-            // A drawn face resting on a track floor, such as a curb or railing top, keeps that
-            // floor's verdict. One with no floor right under it is off wherever `track` says so.
+            // A drawn face on a track floor or at its edge, such as a curb or railing top, keeps
+            // that floor's verdict. One with no floor there sits off the floors the route drives on,
+            // so it is off wherever `track` says so, rails or not.
             let on_track = |p: [f64; 3]| {
                 let w = place(p);
-                under
-                    .near([w[0], w[1] - SKIN_ON, w[2]], [w[0], w[1] + SKIN_ON, w[2]])
-                    .into_iter()
-                    .any(|i| matches!(head[i].tag, 0 | 1 | 3) && height_at(&kcl::Triangle { v: head[i].v, flag: 0 }, w[0], w[2]).is_some_and(|y| (y - w[1]).abs() <= SKIN_ON))
+                [[0.0, 0.0], [SKIN_NUDGE, 0.0], [-SKIN_NUDGE, 0.0], [0.0, SKIN_NUDGE], [0.0, -SKIN_NUDGE]].iter().any(|d| {
+                    let q = [w[0] + d[0], w[1], w[2] + d[1]];
+                    under
+                        .near([q[0], q[1] - SKIN_ON, q[2]], [q[0], q[1] + SKIN_ON, q[2]])
+                        .into_iter()
+                        .any(|i| matches!(head[i].tag, 0 | 1 | 3) && height_at(&kcl::Triangle { v: head[i].v, flag: 0 }, q[0], q[2]).is_some_and(|y| (y - q[1]).abs() <= SKIN_ON))
+                })
             };
             let mut cache = std::collections::HashMap::new();
             tris.iter()
                 .flat_map(|t| match t.tag == 0 && facing_up(&t.v) > ROAD_FACING && !base_keys.contains(&corners(t)) {
                     true => b
-                        .split_by(t.v.map(|p| rail_pose.wii(p)), &mut cache, &|p| b.off_route(p) || on_rescue(p) || (tr.is_off(p) && !on_track(p)))
+                        .split_by(t.v.map(|p| rail_pose.wii(p)), &mut cache, &|p| b.off_route(p) || on_rescue(p) || (!on_track(p) && tr.is_off_past_rails(p)))
                         .into_iter()
                         .map(|(v, off)| CollisionTri { v: wound_up(v.map(place)), tag: if off { 6 } else { 0 } })
                         .collect(),
@@ -3548,20 +3552,26 @@ pub(crate) enum Lost {
     /// It drives back onto the route more than `rails::RAIL_PROGRESS_GAP` round the lap from
     /// every rail beside it, so a kart jumping off the rail onto it would skip part of the lap.
     Astray,
+    /// No drive from the race route reaches it: a roof or wall top a kart lands on only by
+    /// jumping off the rail.
+    Apart,
 }
 
 /// The floors among `faces` that touch `clearance` but don't carry on from a rail there, by
-/// `reach` round `route`. The route crosses none of them.
+/// `reach` round `route`. The route crosses none of them. A floor no drive from the route reaches
+/// is apart where `off` calls its centre and every corner off the track, rails or not.
 pub(crate) fn lost_floors(
     tris: &[kcl::Triangle],
     faces: impl Iterator<Item = usize>,
     clearance: &rails::Clearance,
     reach: &reach::Reach,
     route: &reach::Route,
+    off: impl Fn([f64; 3]) -> bool,
 ) -> std::collections::HashMap<usize, Lost> {
     faces
         .filter(|&i| reach.is_floor(i) && !reach.crossed(i) && clearance.touches(&tris[i].v))
         .filter_map(|i| match reach.back(i) {
+            _ if !reach.reached(i) && off(tri_centre(&tris[i].v)) && tris[i].v.iter().all(|&p| off(p)) => Some((i, Lost::Apart)),
             None => Some((i, Lost::Pit)),
             Some((joins, _)) if !clearance.follows(&tris[i].v, joins, route) => Some((i, Lost::Astray)),
             Some(_) => None,
@@ -6586,6 +6596,30 @@ mod tests {
             }
         }
         assert!(checked > 500, "only {checked} rail points run along the route");
+    }
+
+    /// A rail's clearance spares only floors the route drives onto. The back-wall top behind the
+    /// back straight after the second fountain, and the mall roof by the exit ramp, lie within
+    /// reach of a jump off a handrail or grassy-ledge rail, but no drive from the route gets
+    /// there, so Lakitu picks up on them.
+    #[test]
+    fn coconut_mall_lakitu_waits_on_floors_cut_off_from_the_route_by_rails() {
+        let Some(built) = coconut_mall_built() else { return };
+        let Some(dir) = wii_course_dir() else { return };
+        let kcl_tris = kcl::parse(&fs::read(dir.join("course.kcl")).unwrap()).unwrap();
+        let k = kmp::parse(&fs::read(dir.join("course.kmp")).unwrap()).unwrap();
+        let lowest = kcl_tris.iter().flat_map(|t| t.v).map(|v| v[1]).fold(GROUND_Y, f64::min);
+        let by_rail = rails::Clearance::new(&rails::course_rails(&dir.join(crate::chevron::COURSE_MODEL), &k, true, true).unwrap(), lowest);
+        let floors = BuiltFloors::new(built);
+        for (spot, p) in [
+            ("back-wall top after the second fountain", [-8609.0, 1329.0, -49532.0]),
+            ("back-wall top east of it", [-7446.0, 1329.0, -49507.0]),
+            ("mall roof east of the exit ramp", [19506.0, 7000.0, -9431.0]),
+            ("mall roof west of the exit ramp", [13503.0, 7000.0, -6550.0]),
+        ] {
+            assert!(by_rail.contains(p), "the {spot} at {p:.0?} left every rail's clearance");
+            assert_eq!(floors.tag_at(p), Some(RESCUE), "the {spot} at {p:.0?}");
+        }
     }
 
     /// Lakitu picks up wherever a kart can drive off the course in the built collision: on the

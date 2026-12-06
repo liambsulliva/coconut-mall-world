@@ -309,17 +309,20 @@ impl Track {
         out
     }
 
-    /// Whether floor point `p` is off the track: off the route (`off_route`), more than `MARGIN`
-    /// outside every checkpoint quad, or at least `CLEAR` from the route on its level with each
-    /// of the nearest route points there behind a wall, an invisible wall for at least one of
-    /// them. Visible walls alone stand between lanes as often as between track and the ground
-    /// beside it.
+    /// Whether floor point `p` is off the track (`is_off_past_rails`). Inside a rail's clearance
+    /// only floor off the route is.
     pub fn is_off(&self, p: [f64; 3]) -> bool {
+        self.off_route(p) || (!self.clearance.as_ref().is_some_and(|c| c.contains(p)) && self.is_off_past_rails(p))
+    }
+
+    /// Whether floor point `p` is off the track whatever rails stand by it: off the route
+    /// (`off_route`), more than `MARGIN` outside every checkpoint quad, or at least `CLEAR` from
+    /// the route on its level with each of the nearest route points there behind a wall, an
+    /// invisible wall for at least one of them. Visible walls alone stand between lanes as often
+    /// as between track and the ground beside it.
+    pub fn is_off_past_rails(&self, p: [f64; 3]) -> bool {
         if self.off_route(p) {
             return true;
-        }
-        if self.clearance.as_ref().is_some_and(|c| c.contains(p)) {
-            return false;
         }
         let q = [p[0], p[2]];
         if !self.quads.iter().any(|quad| in_poly(quad, q[0], q[1]) || (0..4).any(|i| seg_dist(q, quad[i], quad[(i + 1) % 4]) <= MARGIN)) {
