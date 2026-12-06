@@ -49,6 +49,10 @@ const TEMPLATE_PART: &str = "CTrkPart000";
 /// The narrowest gate on a lap side rail, in metres.
 const LAP_SIDE_RAIL_MIN_WIDTH: f32 = 60.0;
 
+/// How far a dash panel sits above the Wii pad under it, in metres: far enough that the two don't
+/// fight for depth seen from afar.
+const DASH_PANEL_LIFT: f32 = 0.06;
+
 /// How far the scrolling materials' UV0 moves each frame along V, in texture repeats: one tread
 /// on the escalators, and the Wii textures that scroll at about that speed.
 const TREAD_SCROLL_PER_FRAME: f32 = convert::UV_SCROLL_PER_FRAME as f32;
@@ -1234,8 +1238,6 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
         // `CmnObj_DashBoard000_C` is 10.12 m wide and 4.7 m long with its origin at the back
         // edge (z from -0.1 to 4.6), so it is anchored at the pad's back edge and scaled to the
         // pad's footprint along the driving direction.
-        // Far enough above the Wii pad that the two don't fight for depth seen from afar.
-        const DASH_PANEL_LIFT: f32 = 0.06;
         const PANEL_WIDTH: f32 = 10.12;
         const PANEL_LENGTH: f32 = 4.7;
         for (verts, sum_n) in pads {
@@ -1605,5 +1607,139 @@ mod tests {
         assert_eq!(dsts(&rails[1].array("Points")[2]), [100]);
         assert!(rails.iter().all(|r| r.array("Points").iter().all(|p| p.u64_of("Parent") == r.u64_of("Hash"))));
         assert!(rails.iter().all(|r| r.u64_of("Hash") != Some(1)));
+    }
+
+    /// Lap gates for checkpoints at `mids` (x, z in metres) in CKPH `groups`, as
+    /// `strip_and_relocate_race` lays them out, all 30 m wide and on one floor.
+    fn gates_for(mids: &[[f32; 2]], groups: &[(usize, usize, Vec<usize>)]) -> Vec<([f32; 3], f32, Vec<usize>, [f32; 2])> {
+        let mut gates = vec![([0.0; 3], 0.0, vec![], [0.0; 2]); mids.len()];
+        for &(s, n, ref next) in groups {
+            for i in s..s + n {
+                let after = if i + 1 < s + n { vec![i + 1] } else { next.iter().map(|&g| groups[g].0).collect() };
+                gates[i] = ([mids[i][0], 0.0, mids[i][1]], 30.0, after, [1.0, 0.0]);
+            }
+        }
+        gates
+    }
+
+    /// The full-width lap loop: one point per main-loop gate, the last linking back to the first.
+    fn lap_loop(gates: &[([f32; 3], f32, Vec<usize>, [f32; 2])], main: &[usize]) -> Byml {
+        let mut lap = Byml::map();
+        lap.insert("Hash", Byml::U64(1));
+        let n = main.len();
+        let pts = main
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| {
+                let mut p = Byml::map();
+                p.insert("Hash", Byml::U64(500 + k as u64));
+                p.insert("Parent", Byml::U64(1));
+                p.insert("Translation", Byml::floats(&gates[i].0));
+                p.insert("RectSize", Byml::floats(&[240.0, 160.0]));
+                if k + 1 == n {
+                    let mut l = Byml::map();
+                    l.insert("Dst", Byml::U64(500));
+                    l.insert("Src", Byml::U64(500 + k as u64));
+                    p.insert("Links", Byml::Array(vec![l]));
+                }
+                p
+            })
+            .collect();
+        lap.insert("Points", Byml::Array(pts));
+        lap
+    }
+
+    /// Every link between lap rails leaves a rail's last point and enters a rail's first point,
+    /// and every point names its rail as its parent.
+    fn assert_rails_join_at_ends(rails: &[Byml]) {
+        let firsts: BTreeSet<u64> = rails.iter().filter_map(|r| r.array("Points").first()?.u64_of("Hash")).collect();
+        for r in rails {
+            let pts = r.array("Points");
+            for (k, p) in pts.iter().enumerate() {
+                assert_eq!(p.u64_of("Parent"), r.u64_of("Hash"), "point {:?} names another rail", p.u64_of("Hash"));
+                for l in p.array("Links") {
+                    assert_eq!(k + 1, pts.len(), "point {:?} links out from the middle of its rail", p.u64_of("Hash"));
+                    let dst = l.u64_of("Dst").unwrap();
+                    assert!(firsts.contains(&dst), "link into {dst:#x}, the middle of a rail");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lap_side_rails_fork_and_merge_at_rail_ends() {
+        // As Coconut Mall's checkpoints: the loop is groups 0, 1 and 2, and group 3, the shortcut
+        // tunnel, leaves after group 0 and rejoins at group 2.
+        let groups = vec![(0, 6, vec![1, 3]), (6, 3, vec![2]), (9, 3, vec![0]), (12, 2, vec![2])];
+        let mut mids: Vec<[f32; 2]> = (0..12).map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 12.0;
+            [500.0 * a.cos(), 500.0 * a.sin()]
+        }).collect();
+        mids.extend([[-150.0, 200.0], [-250.0, 100.0]]);
+        let gates = gates_for(&mids, &groups);
+        let mut lap = lap_loop(&gates, &(0..12).collect::<Vec<_>>());
+        let side = lap_side_rails(&mut lap, &gates, &groups);
+        let rails: Vec<Byml> = std::iter::once(lap).chain(side).collect();
+        let tunnel = rails
+            .iter()
+            .find(|r| r.array("Points").iter().any(|p| p.u64_of("Hash") == Some(0x00C0_C0A0_0000_0000 | 12)))
+            .expect("no lap rail through the tunnel");
+        assert_eq!(tunnel.array("Points").len(), 2);
+        let width = |p: &Byml| p.array("RectSize").first().and_then(Byml::as_f64).unwrap_or(0.0);
+        assert!(tunnel.array("Points").iter().all(|p| width(p) >= LAP_SIDE_RAIL_MIN_WIDTH as f64));
+        assert_rails_join_at_ends(&rails);
+    }
+
+    #[test]
+    fn coconut_mall_tunnel_has_a_lap_rail() {
+        let Some(dir) = convert::wii_course_dir() else { return };
+        let k = kmp::parse(&fs::read(dir.join("course.kmp")).unwrap()).unwrap();
+        let ckph = k.rows("CKPH");
+        let groups: Vec<(usize, usize, Vec<usize>)> = ckph
+            .iter()
+            .enumerate()
+            .map(|(g, h)| (h["start"][0] as usize, h["length"][0] as usize, h["next"].iter().map(|&v| v as usize).filter(|&n| n < ckph.len() && n != g).collect()))
+            .collect();
+        let mids: Vec<[f32; 2]> = k
+            .rows("CKPT")
+            .iter()
+            .map(|c| [((c["left"][0] + c["right"][0]) / 2.0 * convert::SCALE[0]) as f32, ((c["left"][1] + c["right"][1]) / 2.0 * convert::SCALE[2]) as f32])
+            .collect();
+        let gates = gates_for(&mids, &groups);
+        let mut main = vec![0usize];
+        while let Some(&nx) = groups[*main.last().unwrap()].2.first().filter(|&&n| n != 0) {
+            main.push(nx);
+        }
+        let loop_gates: Vec<usize> = main.iter().flat_map(|&g| groups[g].0..groups[g].0 + groups[g].1).collect();
+        let mut lap = lap_loop(&gates, &loop_gates);
+        let side = lap_side_rails(&mut lap, &gates, &groups);
+        for (g, &(s, n, _)) in groups.iter().enumerate().filter(|(g, _)| !main.contains(g)) {
+            let want: Vec<u64> = (s..s + n).map(|i| 0x00C0_C0A0_0000_0000 | i as u64).collect();
+            assert!(
+                side.iter().any(|r| r.array("Points").iter().filter_map(|p| p.u64_of("Hash")).collect::<Vec<_>>() == want),
+                "no lap rail for checkpoint group {g} (checkpoints {s} to {})",
+                s + n - 1
+            );
+        }
+        let rails: Vec<Byml> = std::iter::once(lap).chain(side).collect();
+        assert_rails_join_at_ends(&rails);
+    }
+
+    #[test]
+    fn treads_scroll() {
+        let mut root = Byml::map();
+        add_tread_scroll(&mut root);
+        let ext = root.get("GameModelInfo").map(|g| g.array("ModelInfoExtension")).unwrap_or_default();
+        assert_eq!(ext.len(), 1);
+        assert_eq!(ext[0].str_or("$type", ""), "game__GameModelInfoExtensionShapeUVAnimGParam");
+        assert!(matches!(ext[0].get("FrameAnim").and_then(|f| f.get("Amplitude")), Some(Byml::F32(v)) if *v == TREAD_SCROLL_PER_FRAME && *v > 0.0));
+        assert!(matches!(ext[0].get("Translate").and_then(|t| t.get("Y")), Some(Byml::F32(v)) if *v == 1.0));
+    }
+
+    #[test]
+    fn dash_panels_clear_the_wii_pad() {
+        // At 2 cm the panel and the pad fought for depth along their shared edge.
+        let lift = DASH_PANEL_LIFT;
+        assert!(lift >= 0.05, "dash panels sit {lift} m above the Wii pad");
     }
 }

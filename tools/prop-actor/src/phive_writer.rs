@@ -403,6 +403,46 @@ fn build_top_level_tree(boxes: &[Aabb]) -> Vec<SimdNode> {
     nodes
 }
 
+/// Grow the donor's material rows `mats` and their collision filters `filters` (Phive sections 1
+/// and 2, 16 bytes a row) from road, off-road and wall to the seven tags `CollisionTri` uses.
+/// Fails unless every tag ends up with its material, so a donor laid out another way can't drop a
+/// row without anyone noticing.
+fn add_materials(mats: &mut Vec<u8>, filters: &mut Vec<u8>) -> Result<()> {
+    let row = |s: &str| (0..16).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect::<Vec<u8>>();
+    // Tag 3 is the dash boost pad, as in CmnObj_DashBoard000_A.bphsh.
+    if mats.len() == 48 && filters.len() == 48 {
+        mats.extend(row("04000000000000000001000000000000"));
+        filters.extend(row("ffffff1f00000000ffffff0700000000"));
+    }
+    // The donor's tag 2 is material 0x1c, which Phive/Config/PhiveConfig.byml names Fall, not a
+    // wall. Shipped courses make an unridable wall from Wall (0x0a) with user shape tag 7,
+    // WallRideOff, as Stage_Cinema_A does.
+    if mats.len() >= 48 && mats[32] == 0x1c {
+        mats[32..48].copy_from_slice(&row("0a000000050000008000000000000000"));
+    }
+    // Tag 4 is type 0x1e, the pole material that shipped light poles, goal poles and pillars use,
+    // which bounces a kart off with a trick. Tag 5 is type 0x0a, the shipped wall a kart can ride
+    // along after a jump; tag 2 can't be ridden, so invisible walls keep it.
+    if mats.len() == 64 && filters.len() == 64 {
+        mats.extend(row("1e000000050000000000000000000000"));
+        filters.extend(row("fefff71f00000000ffffffffffffffff"));
+        mats.extend(row("0a000000050000000000000000000000"));
+        filters.extend(row("ffffffffffffffffffffffffffffffff"));
+    }
+    // Tag 6 is type 0x0f, Rescue on grass (sub-material 0x08): Lakitu picks up a kart that touches
+    // it. Shipped courses put it on out-of-bounds floors, such as the clouds under Rainbow Road and
+    // the middle of the quicksand pits.
+    if mats.len() == 96 && filters.len() == 96 {
+        mats.extend(row("0f000000080000000000000000000000"));
+        filters.extend(row("ffffffffffffffffffffffffffffffff"));
+    }
+    let types: Vec<u8> = mats.chunks(16).map(|r| r[0]).collect();
+    if types.len() != 7 || types[2..] != [0x0a, 0x04, 0x1e, 0x0a, 0x0f] || filters.len() != mats.len() {
+        return Err(format!("donor material rows end up as types {types:02x?}, not the 7 collision tags").into());
+    }
+    Ok(())
+}
+
 /// Build an uncompressed `.bphsh` Phive mesh collision file from `tris`, borrowing the Phive
 /// container, material tables and Havok type definitions from `donor_bphsh`.
 pub fn build_bphsh(donor_bphsh: &[u8], tris: &[CollisionTri]) -> Result<Vec<u8>> {
@@ -413,39 +453,8 @@ pub fn build_bphsh(donor_bphsh: &[u8], tris: &[CollisionTri]) -> Result<Vec<u8>>
     if phive.sections.len() < 3 {
         return Err("donor .bphsh has fewer than 3 Phive sections".into());
     }
-    // Append a 4th material slot (tag 3 = dash boost pad, matching CmnObj_DashBoard000_A.bphsh)
-    // when the donor only carries the 3 base entries (road, off-road, wall).
-    if phive.sections[1].len() == 48 && phive.sections[2].len() == 48 {
-        phive.sections[1].extend_from_slice(&[
-            0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ]);
-        phive.sections[2].extend_from_slice(&[
-            0xFF, 0xFF, 0xFF, 0x1F, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x07, 0x00, 0x00, 0x00, 0x00,
-        ]);
-    }
-    // Tag 4 is type 0x1e, the pole material that shipped light poles, goal poles and pillars use,
-    // which bounces a kart off with a trick. Tag 5 is type 0x0a, the shipped wall a kart can ride
-    // along after a jump; tag 2 can't be ridden, so invisible walls keep it.
-    let row = |s: &str| (0..16).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect::<Vec<u8>>();
-    // The donor's tag 2 is material 0x1c, which Phive/Config/PhiveConfig.byml names Fall, not a
-    // wall. Shipped courses make an unridable wall from Wall (0x0a) with user shape tag 7,
-    // WallRideOff, as Stage_Cinema_A does.
-    if phive.sections[1].len() >= 48 && phive.sections[1][32] == 0x1c {
-        phive.sections[1][32..48].copy_from_slice(&row("0a000000050000008000000000000000"));
-    }
-    if phive.sections[1].len() == 64 && phive.sections[2].len() == 64 {
-        phive.sections[1].extend(row("1e000000050000000000000000000000"));
-        phive.sections[2].extend(row("fefff71f00000000ffffffffffffffff"));
-        phive.sections[1].extend(row("0a000000050000000000000000000000"));
-        phive.sections[2].extend(row("ffffffffffffffffffffffffffffffff"));
-    }
-    // Tag 6 is type 0x0f, Rescue on grass (sub-material 0x08): Lakitu picks up a kart that touches
-    // it. Shipped courses put it on out-of-bounds floors, such as the clouds under Rainbow Road and
-    // the middle of the quicksand pits.
-    if phive.sections[1].len() == 96 && phive.sections[2].len() == 96 {
-        phive.sections[1].extend(row("0f000000080000000000000000000000"));
-        phive.sections[2].extend(row("ffffffffffffffffffffffffffffffff"));
-    }
+    let [_, mats, filters, ..] = &mut phive.sections[..] else { unreachable!() };
+    add_materials(mats, filters)?;
     let mut tag = Tagfile::parse(&phive.sections[0])?;
 
     let ty_named = |name: &str| -> Result<usize> {
@@ -659,5 +668,31 @@ mod tests {
         let tree = build_top_level_tree(&boxes);
         assert!(tree.len() >= 2);
         assert_eq!(tree[1].leaves as usize, boxes.len());
+    }
+
+    fn hex_rows(rows: &[&str]) -> Vec<u8> {
+        rows.concat().as_bytes().chunks(2).map(|h| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn material_rows_cover_every_tag() {
+        // The GBA Peach Circuit donor's road, off-road and Fall rows, with their filters.
+        let mut mats = hex_rows(&["04000000040000000000000000000000", "06000000080000000000000000000000", "1c000000000000000000000000000000"]);
+        let mut filters = hex_rows(&["ffffff1f00000000ffffff0700000000"; 3]);
+        add_materials(&mut mats, &mut filters).unwrap();
+        let rows: Vec<&[u8]> = mats.chunks(16).collect();
+        assert_eq!(rows.len(), 7);
+        // Tag 2 is Wall with WallRideOff, never Fall, which calls Lakitu mid-air.
+        assert_eq!(rows[2], hex_rows(&["0a000000050000008000000000000000"]));
+        assert_eq!(rows[3], hex_rows(&["04000000000000000001000000000000"]));
+        // Tag 4 is the pole that palms and pillars bounce karts off with a trick.
+        assert_eq!(rows[4], hex_rows(&["1e000000050000000000000000000000"]));
+        assert_eq!(&filters[64..80], hex_rows(&["fefff71f00000000ffffffffffffffff"]));
+        assert_eq!(rows[5], hex_rows(&["0a000000050000000000000000000000"]));
+        assert_eq!(rows[6], hex_rows(&["0f000000080000000000000000000000"]));
+        // A donor with another number of rows gets no pole row, so it fails instead.
+        let mut mats = hex_rows(&["04000000040000000000000000000000"; 2]);
+        let mut filters = hex_rows(&["ffffff1f00000000ffffff0700000000"; 2]);
+        assert!(add_materials(&mut mats, &mut filters).is_err());
     }
 }

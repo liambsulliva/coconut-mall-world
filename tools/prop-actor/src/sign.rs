@@ -444,4 +444,20 @@ mod tests {
         let copy = rsdb_row(&rows).unwrap();
         assert_eq!(copy.get("__RowId").and_then(Byml::as_str), Some(format!("Work/Gyml/ActorGParam/{}.gear__ActorGParam.gyml", actor(PART)).as_str()));
     }
+
+    #[test]
+    fn a_sign_stands_at_each_of_the_four_escalators() {
+        let Some(dir) = crate::convert::wii_course_dir() else { return };
+        let k = kmp::parse(&std::fs::read(dir.join("course.kmp")).unwrap()).unwrap();
+        let escalators: Vec<[f64; 3]> = k.rows("GOBJ").iter().filter(|r| spot(r["id"][0] as u16).is_some()).map(|r| kmp::vec3(r, "pos")).collect();
+        let signs = spots(&k);
+        assert_eq!((escalators.len(), signs.len()), (4, 4));
+        // Each beside its own escalator: the offsets reach about 2,000 units at the Wii's scale.
+        for (e, (s, _)) in escalators.iter().zip(&signs) {
+            assert!((s[0] - e[0]).hypot(s[2] - e[2]) < 3000.0, "sign at {s:.0?} far from escalator at {e:.0?}");
+        }
+        for (i, a) in signs.iter().enumerate() {
+            assert!(signs[i + 1..].iter().all(|b| (a.0[0] - b.0[0]).hypot(a.0[2] - b.0[2]) > 500.0), "two signs at one spot");
+        }
+    }
 }

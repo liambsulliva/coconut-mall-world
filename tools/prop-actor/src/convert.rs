@@ -1254,24 +1254,7 @@ pub fn collision(args: &[String]) -> Result<()> {
     // gives them no collision.
     let mut n_palms = 0usize;
     for row in parsed_kmp.iter().flat_map(|k| k.rows("GOBJ")).filter(|r| r["id"][0] as u16 == PALM_GOBJ) {
-        let (base, scale) = (kmp::vec3(row, "pos"), kmp::vec3(row, "scale"));
-        let ring = |y: f64| -> Vec<[f64; 3]> {
-            (0..8)
-                .map(|k| {
-                    let a = k as f64 * std::f64::consts::TAU / 8.0;
-                    let r = PALM_TRUNK[0] * scale[0].max(scale[2]);
-                    place([base[0] + r * a.cos(), base[1] + y * scale[1], base[2] + r * a.sin()])
-                })
-                .collect()
-        };
-        let (lo, hi) = (ring(0.0), ring(PALM_TRUNK[1]));
-        for k in 0..8 {
-            let j = (k + 1) % 8;
-            // Both windings, so the trunk is solid whichever way a face points.
-            for v in [[lo[k], hi[k], lo[j]], [lo[j], hi[k], hi[j]], [lo[k], lo[j], hi[k]], [lo[j], hi[j], hi[k]]] {
-                tris.push(CollisionTri { v, tag: 4 });
-            }
-        }
+        tris.extend(palm_trunk(kmp::vec3(row, "pos"), kmp::vec3(row, "scale"), &place));
         n_palms += 1;
     }
     let donor_raw = read_file(&donor_path)?;
@@ -1283,6 +1266,29 @@ pub fn collision(args: &[String]) -> Result<()> {
         raw.len()
     );
     Ok(())
+}
+
+/// Collision for the palm at KMP `pos` and `scale`: an eight-sided tag-4 pole up its trunk.
+fn palm_trunk(base: [f64; 3], scale: [f64; 3], place: impl Fn([f64; 3]) -> [f64; 3]) -> Vec<CollisionTri> {
+    let ring = |y: f64| -> Vec<[f64; 3]> {
+        (0..8)
+            .map(|k| {
+                let a = k as f64 * std::f64::consts::TAU / 8.0;
+                let r = PALM_TRUNK[0] * scale[0].max(scale[2]);
+                place([base[0] + r * a.cos(), base[1] + y * scale[1], base[2] + r * a.sin()])
+            })
+            .collect()
+    };
+    let (lo, hi) = (ring(0.0), ring(PALM_TRUNK[1]));
+    let mut tris = vec![];
+    for k in 0..8 {
+        let j = (k + 1) % 8;
+        // Both windings, so the trunk is solid whichever way a face points.
+        for v in [[lo[k], hi[k], lo[j]], [lo[j], hi[k], hi[j]], [lo[k], lo[j], hi[k]], [lo[j], hi[j], hi[k]]] {
+            tris.push(CollisionTri { v, tag: 4 });
+        }
+    }
+    tris
 }
 
 /// The upward-facing share of a triangle's normal, from -1 (ceiling) to 1 (floor).
@@ -1592,6 +1598,17 @@ pub fn scale(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The Wii Coconut Mall files for tests that check the real course: `MKW_WII_COURSE`, else
+/// `extracted/wii/shopping_course` in the checkout. None where the game files aren't present, and
+/// those tests then pass without checking anything.
+#[cfg(test)]
+pub(crate) fn wii_course_dir() -> Option<PathBuf> {
+    let dir = env::var_os("MKW_WII_COURSE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extracted/wii/shopping_course"));
+    dir.join("course.kmp").is_file().then_some(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1755,6 +1772,113 @@ mod tests {
     fn texture_names_are_safe() {
         assert_eq!(switch_tex_name("sh_road.01", "Alb"), "Stage_CoconutMall_sh_road_01_Alb");
         assert_eq!(switch_tex_name("a b\u{FFFD}", "Msk"), "Stage_CoconutMall_a_b__Msk");
+    }
+
+    #[test]
+    fn palm_trunks_are_tag_4_poles_up_the_trunk() {
+        let place = |p: [f64; 3]| p.map(|x| x * SCALE[0]);
+        let (base, scale) = ([-19250.0, 852.0, -4171.0], [1.5, 1.0, 1.5]);
+        let tris = palm_trunk(base, scale, place);
+        assert_eq!(tris.len(), 32);
+        assert!(tris.iter().all(|t| t.tag == 4), "a trunk face is not the pole tag");
+        // From the palm's origin, which sits under the planter floor, to where the fronds start.
+        let ys: Vec<f64> = tris.iter().flat_map(|t| t.v.map(|p| p[1])).collect();
+        let (lo, hi) = (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max));
+        assert!((lo - base[1] * SCALE[1]).abs() < 1e-9);
+        assert!(hi - lo >= 1300.0 * scale[1] * SCALE[1]);
+        // Every face stands upright around the palm, so a kart meets it side on.
+        for t in &tris {
+            let mid = [0, 2].map(|k| (t.v[0][k] + t.v[1][k] + t.v[2][k]) / 3.0 - base[k] * SCALE[k]);
+            assert!(mid[0].hypot(mid[1]) > 0.5, "face {t:?} off the trunk");
+        }
+    }
+
+    #[test]
+    fn pillars_bounce_as_tag_4_poles() {
+        // Two triangles of upright wall from a to b, 10 m tall.
+        let side = |a: [f64; 2], b: [f64; 2]| {
+            let (p, q) = ([a[0], 0.0, a[1]], [b[0], 0.0, b[1]]);
+            let (pt, qt) = ([a[0], 10.0, a[1]], [b[0], 10.0, b[1]]);
+            [CollisionTri { v: [p, q, qt], tag: 5 }, CollisionTri { v: [p, qt, pt], tag: 5 }]
+        };
+        // A 2 m square pillar whose last face is 3 cm off the others, as Wii collision faces often
+        // are, beside a 30 m wall.
+        let mut tris: Vec<CollisionTri> = [
+            side([0.0, 0.0], [2.0, 0.0]),
+            side([2.0, 0.0], [2.0, 2.0]),
+            side([2.0, 2.0], [0.0, 2.0]),
+            side([-0.03, 2.0], [-0.03, 0.0]),
+            side([10.0, 0.0], [40.0, 0.0]),
+        ]
+        .concat();
+        assert_eq!(tag_pillars(&mut tris), (8, 1));
+        assert!(tris[..8].iter().all(|t| t.tag == 4), "the pillar lost its pole tag");
+        assert!(tris[8..].iter().all(|t| t.tag == 5), "the long wall became a pole");
+    }
+
+    #[test]
+    fn coconut_mall_route_floor_is_never_rescue() {
+        let Some(dir) = wii_course_dir() else { return };
+        let tris = kcl::parse(&fs::read(dir.join("course.kcl")).unwrap()).unwrap();
+        let k = kmp::parse(&fs::read(dir.join("course.kmp")).unwrap()).unwrap();
+        let palms: Vec<_> = k.rows("GOBJ").iter().filter(|r| r["id"][0] as u16 == PALM_GOBJ).map(|r| kmp::vec3(r, "pos")).collect();
+        let rescue = rescue_floors(&tris, &palms, &enemy_route_samples(&k));
+        // Rescue faces a kart at `p` drives on: from 600 units under it to just above.
+        let under = |p: [f64; 3]| -> Vec<usize> {
+            rescue.iter().copied().filter(|&i| height_at(&tris[i], p[0], p[2]).is_some_and(|y| y > p[1] - 600.0 && y < p[1] + 50.0)).collect()
+        };
+
+        // The main road from the start to the first fountain: enemy route groups from the first,
+        // each to the first group after it, up to the route point nearest a fountain.
+        let enpt: Vec<[f64; 3]> = k.rows("ENPT").iter().map(|r| kmp::vec3(r, "pos")).collect();
+        let enph = k.rows("ENPH");
+        let fountains: Vec<[f64; 3]> = k.rows("GOBJ").iter().filter(|r| r["id"][0] == 11.0).map(|r| kmp::vec3(r, "pos")).collect();
+        let nearest = |f: &[f64; 3]| (0..enpt.len()).min_by(|&a, &b| (enpt[a][0] - f[0]).hypot(enpt[a][2] - f[2]).total_cmp(&(enpt[b][0] - f[0]).hypot(enpt[b][2] - f[2])));
+        let at_fountain: Vec<usize> = fountains.iter().filter_map(nearest).collect();
+        let (mut road, mut g, mut seen) = (vec![], 0usize, std::collections::HashSet::new());
+        'walk: while seen.insert(g) {
+            let (s, n) = (enph[g]["start"][0] as usize, enph[g]["length"][0] as usize);
+            for i in s..s + n {
+                road.push(enpt[i]);
+                if at_fountain.contains(&i) {
+                    break 'walk;
+                }
+            }
+            match enph[g]["next"].first() {
+                Some(&nx) if nx != 255.0 => g = nx as usize,
+                _ => break,
+            }
+        }
+        assert!(road.len() > 20, "the walk to the first fountain found {} route points", road.len());
+        for w in road.windows(2) {
+            for s in 0..=4 {
+                let p = [0, 1, 2].map(|a| w[0][a] + (w[1][a] - w[0][a]) * s as f64 / 4.0);
+                assert!(under(p).is_empty(), "Rescue under the main road before the first fountain at {p:.0?}");
+            }
+        }
+
+        // The first shortcut tunnel: the checkpoint group off the main loop, on the lowest floor.
+        let (ckph, ckpt) = (k.rows("CKPH"), k.rows("CKPT"));
+        let mut main = vec![0usize];
+        while let Some(&nx) = ckph[*main.last().unwrap()]["next"].first().filter(|&&n| n != 255.0 && n != 0.0) {
+            main.push(nx as usize);
+        }
+        let tunnel: Vec<usize> = (0..ckph.len()).filter(|g| !main.contains(g)).collect();
+        assert!(!tunnel.is_empty(), "no checkpoint group off the main loop");
+        for g in tunnel {
+            let (s, n) = (ckph[g]["start"][0] as usize, ckph[g]["length"][0] as usize);
+            for c in &ckpt[s..s + n] {
+                let (l, r) = (&c["left"], &c["right"]);
+                let (x, z) = ((l[0] + r[0]) / 2.0, (l[1] + r[1]) / 2.0);
+                let floor = tris
+                    .iter()
+                    .filter(|t| facing_up(&t.v) > 0.7 && matches!(kcl::classify(t.flag), Some(kcl::Surface::Road | kcl::Surface::OffRoad | kcl::Surface::Boost)))
+                    .filter_map(|t| height_at(t, x, z))
+                    .fold(f64::MAX, f64::min);
+                assert!(floor < f64::MAX, "no floor under tunnel checkpoint at ({x:.0}, {z:.0})");
+                assert!(under([x, floor, z]).is_empty(), "Rescue in the shortcut tunnel at ({x:.0}, {floor:.0}, {z:.0})");
+            }
+        }
     }
 }
 
