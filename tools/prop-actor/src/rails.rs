@@ -1004,13 +1004,16 @@ impl Spiral {
         })
     }
 
-    /// Whether `p` lies on the halfpipe: the outer wall's face, from the road beside it up to the lip
-    /// (`HALFPIPE_REACH` past it), within the lip's turn round the axis.
-    pub fn on_halfpipe(&self, p: V3) -> bool {
-        let Some(lip) = self.lip_at(p) else { return false };
+    /// Whether the face `v` lies on the halfpipe: the outer wall's face, from the road beside it up
+    /// to the lip (`HALFPIPE_REACH` past it), and the wall's top behind the lip (`HALFPIPE_TOP`),
+    /// with its middle within the lip's turn round the axis. A corner past either end of the lip
+    /// counts from that end, as the wall's top runs on past the step where the lip stops.
+    pub fn on_halfpipe(&self, v: &[V3; 3]) -> bool {
         let r = |q: V3| (q[0] - self.axis[0]).hypot(q[2] - self.axis[1]);
         let reach = HALFPIPE_REACH / SCALE;
-        r(p) >= self.route_r && r(p) <= r(lip) + reach && p[1] <= lip[1] + reach && p[1] >= route_y(&self.route, p) - reach
+        let end = |p: V3| [self.outer.first(), self.outer.last()].into_iter().flatten().copied().min_by(|a, b| plan_dist(p, *a).total_cmp(&plan_dist(p, *b)));
+        let on = |p: V3, lip: V3| r(p) >= self.route_r && r(p) <= r(lip) + HALFPIPE_TOP / SCALE && p[1] <= lip[1] + reach && p[1] >= route_y(&self.route, p) - reach;
+        self.lip_at(mul(add(add(v[0], v[1]), v[2]), 1.0 / 3.0)).is_some() && v.iter().all(|&p| self.lip_at(p).or_else(|| end(p)).is_some_and(|lip| on(p, lip)))
     }
 
     /// The pickups over the halfpipe, every `PICKUP_STEP` along the lip in race order, starting
@@ -1037,8 +1040,11 @@ impl Spiral {
     }
 }
 
-/// How far past the lip, out and up, and below the road, in metres, the halfpipe reaches.
+/// How far over the lip and below the road, in metres, the halfpipe reaches.
 const HALFPIPE_REACH: f64 = 0.5;
+/// How far back from the lip, in metres, the halfpipe reaches: past the wall's flat top, which
+/// Coconut Mall draws 2.1 to 3.3 m deep.
+const HALFPIPE_TOP: f64 = 4.0;
 
 /// What hangs over a halfpipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4349,7 +4355,7 @@ mod tests {
                     let (up, inward) = ((p[1] - lip[1]) * SCALE, (r(lip) - r(p)) * SCALE);
                     assert!(up.abs() < 0.3, "spiral {i} pickup {n} hangs {up:.2} m over the lip");
                     assert!((inward - PICKUP_IN).abs() < 0.3, "spiral {i} pickup {n} hangs {inward:.2} m in from the lip");
-                    assert!(s.on_halfpipe(p), "spiral {i} pickup {n} hangs over no halfpipe");
+                    assert!(s.on_halfpipe(&[p; 3]), "spiral {i} pickup {n} hangs over no halfpipe");
                 }
             }
             // Race order: the first pickup is nearest the end of the spiral the race enters by.

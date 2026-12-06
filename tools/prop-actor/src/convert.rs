@@ -1383,13 +1383,14 @@ fn build_collision(args: &[String]) -> Result<Walls> {
         None => None,
     };
     // The curved outer wall of each spiral ramp is the Wii's road from the ramp's top to its foot,
-    // and karts ride up it as it is. The drawn wall gets no collision of its own, so none lies
-    // over the Wii's curve.
+    // and karts ride up it as it is. The drawn wall, its flat top included, gets no collision of
+    // its own: the Wii's wall stops at the lip, so a kart that rides over it falls back onto the
+    // curve, with no edge to catch on and no rescue floor to land on.
     let halfpipes = match (&model, parsed_kmp.as_ref().filter(|_| wii_rails)) {
         (Some(m), Some(k)) => rails::spirals(&rails::triangles(m), k),
         _ => vec![],
     };
-    let on_halfpipe = |v: &[[f64; 3]; 3]| halfpipes.iter().any(|h| v.iter().all(|&p| h.on_halfpipe(p)));
+    let on_halfpipe = |v: &[[f64; 3]; 3]| halfpipes.iter().any(|h| h.on_halfpipe(v));
     // The beams over the spiral walls go, as they do from the course model (`cut_spiral_beams`).
     let beam_cut: std::collections::HashSet<usize> = match (&model, &parsed_kmp) {
         (Some(m), Some(k)) => {
