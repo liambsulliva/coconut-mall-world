@@ -83,9 +83,10 @@ pub struct Rail {
     pub points: Vec<V3>,
     /// Written with Bezier handles; straight rails are runs of straight segments.
     pub curved: bool,
-    /// Lifts on a non-piped rail (such as a `curb_lead` ramp off a brick curb) that draw a pipe
-    /// flush under the lifted stretch so no grind path floats in empty air.
-    pub pipe_lifts: Vec<RailingLift>,
+    /// The ramps off a brick curb up to a stair railing (`curb_lead`), each from its foot on the
+    /// curb top to the railing's low end, in Wii units. The model step draws a metal riser along
+    /// each one (`curb_risers`).
+    pub riser: Vec<Vec<V3>>,
 }
 
 impl Rail {
@@ -486,7 +487,7 @@ pub fn escalators(tris: &[Tri], k: &kmp::Kmp) -> Vec<Rail> {
             }
             let world: Vec<V3> = simplify(&pts, 1.5).into_iter().map(|p| f.world(p)).collect();
             if length(&world) * SCALE >= MIN_LENGTH {
-                out.push(Rail { kind: Kind::Escalator, label: format!("escalator {gi} x {xc:.0}"), points: world, curved: false, pipe_lifts: vec![] });
+                out.push(Rail { kind: Kind::Escalator, label: format!("escalator {gi} x {xc:.0}"), points: world, curved: false, riser: vec![] });
             }
         }
     }
@@ -618,7 +619,7 @@ pub fn handrails(tris: &[Tri]) -> Vec<Rail> {
     let lifts = lifts_for(&tops, tris);
     tops.into_iter()
         .enumerate()
-        .map(|(i, top)| Rail { kind: Kind::Handrail, label: format!("railing {i}"), points: lifted(&chamfered(&top, SCALE), &lifts, LIFT_RAIL_STEP / SCALE), curved: false, pipe_lifts: vec![] })
+        .map(|(i, top)| Rail { kind: Kind::Handrail, label: format!("railing {i}"), points: lifted(&chamfered(&top, SCALE), &lifts, LIFT_RAIL_STEP / SCALE), curved: false, riser: vec![] })
         .collect()
 }
 
@@ -1717,7 +1718,7 @@ pub fn ledges(tris: &[Tri], k: &kmp::Kmp) -> Vec<Rail> {
             if points[0][1] > points[points.len() - 1][1] {
                 points.reverse();
             }
-            Rail { kind: Kind::Ledge, label: format!("grassy ledge {i}"), points, curved: false, pipe_lifts: vec![] }
+            Rail { kind: Kind::Ledge, label: format!("grassy ledge {i}"), points, curved: false, riser: vec![] }
         })
         .collect()
 }
@@ -1904,7 +1905,7 @@ pub fn ground_ends(rails: &mut [Rail], ground: &Ground, which: impl Fn(usize, &R
 /// over the floor (`turn_off`). At the foot of a spiral the race climbs, it snakes round the
 /// planter there (`snake`).
 pub fn spiral_rails(i: usize, s: &Spiral, tris: &[Tri], ground: Option<&Ground>) -> Vec<Rail> {
-    let mut inner = Rail { kind: Kind::SpiralInner, label: format!("spiral {i} SpiralInner"), points: s.inner.clone(), curved: true, pipe_lifts: vec![] };
+    let mut inner = Rail { kind: Kind::SpiralInner, label: format!("spiral {i} SpiralInner"), points: s.inner.clone(), curved: true, riser: vec![] };
     if let Some(g) = ground {
         let lift = inner.ride_lift() / SCALE;
         if s.leaves_at_foot() {
@@ -1916,7 +1917,7 @@ pub fn spiral_rails(i: usize, s: &Spiral, tris: &[Tri], ground: Option<&Ground>)
             inner.points = points;
         }
     }
-    let tail = Rail { kind: Kind::SpiralOuter, label: format!("spiral {i} SpiralOuter"), points: s.tail.clone(), curved: true, pipe_lifts: vec![] };
+    let tail = Rail { kind: Kind::SpiralOuter, label: format!("spiral {i} SpiralOuter"), points: s.tail.clone(), curved: true, riser: vec![] };
     [inner, tail].into_iter().filter(|r| length(&r.points) * SCALE >= MIN_LENGTH).collect()
 }
 
@@ -2072,10 +2073,6 @@ const CURB_MIN: f64 = 20.0;
 /// How close in plan another rail over a curb comes, in metres, before the curb under it gets no
 /// rail of its own.
 const CURB_COVER: f64 = 1.0;
-/// How far in plan a curb rail ends before the low end of the railing it leads to, and how far
-/// under it, in metres: within a hop.
-const CURB_LEAD: f64 = 1.0;
-const CURB_UNDER: f64 = HOP_REACH / 2.0;
 /// How far along the curb from a curb rail's end a railing's low end may sit to count as the one
 /// it leads to, in metres.
 const CURB_LINK: f64 = 4.0;
@@ -2118,10 +2115,11 @@ fn curb_edges(tris: &[Tri]) -> Vec<(V3, V3, V3)> {
 
 /// The ramp at a curb rail's end (the last of `points`) up to the low end of a railing it leads
 /// to: one within `CURB_LINK` of the end along the curb, over the curb within `CURB_COVER`, and
-/// higher than it by no more than `GROUND_GAP`'s top. The rail then ends `CURB_LEAD` before the
-/// railing's low end in plan, and its last stretch rises the way a railing ramps up to a spiral
-/// (`RailingLift`), no steeper than `GROUND_SLOPE`, to `CURB_UNDER` below it.
-fn curb_lead(points: &mut Vec<V3>, railings: &[&Rail]) -> Option<RailingLift> {
+/// higher than it by no more than `GROUND_GAP`'s top. The rail leaves the curb top and rises on a
+/// cubic that ends on the railing's low end at the railing's own grade, so the ride runs on up
+/// the railing with no step or bend, no steeper than `GROUND_SLOPE`. Returns the ramp, from its
+/// foot on the curb top to the railing's low end.
+fn curb_lead(points: &mut Vec<V3>, railings: &[&Rail]) -> Option<Vec<V3>> {
     let n = points.len();
     let (e, back) = (points[n - 1], points[n - 2]);
     let dir = unit([e[0] - back[0], 0.0, e[2] - back[2]]);
@@ -2131,33 +2129,73 @@ fn curb_lead(points: &mut Vec<V3>, railings: &[&Rail]) -> Option<RailingLift> {
         let t = dot(d, dir);
         (t, len(sub(d, mul(dir, t))))
     };
-    let low_ends = railings.iter().map(|r| {
-        let (a, b) = (r.points[0], r.points[r.points.len() - 1]);
-        if a[1] <= b[1] { a } else { b }
+    // Each railing's low end and the point after it, up the railing.
+    let low_ends = railings.iter().filter(|r| r.points.len() >= 2).map(|r| {
+        let m = r.points.len();
+        if r.points[0][1] <= r.points[m - 1][1] { (r.points[0], r.points[1]) } else { (r.points[m - 1], r.points[m - 2]) }
     });
-    let (low, t) = low_ends
-        .filter_map(|l| {
+    let (low, up, t) = low_ends
+        .filter_map(|(l, up)| {
             let (t, side) = place(l);
             let rise = (l[1] - e[1]) * SCALE;
-            (t.abs() * SCALE <= CURB_LINK && side * SCALE <= CURB_COVER && rise > 0.0 && rise <= GROUND_GAP.1).then_some((l, t))
+            (t.abs() * SCALE <= CURB_LINK && side * SCALE <= CURB_COVER && rise > 0.0 && rise <= GROUND_GAP.1).then_some((l, up, t))
         })
-        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))?;
-    let end_t = t - CURB_LEAD / SCALE;
-    while points.len() > 2 && place(points[points.len() - 2]).0 >= end_t {
+        .min_by(|a, b| a.2.abs().total_cmp(&b.2.abs()))?;
+    let rise = low[1] - e[1];
+    // With no grade at either end, a cubic's steepest grade is 1.5 times its average.
+    let foot_t = t - 1.5 * rise / GROUND_SLOPE.to_radians().tan();
+    if place(points[0]).0 >= foot_t {
+        return None;
+    }
+    while place(points[points.len() - 1]).0 >= foot_t {
         points.pop();
     }
-    let last = points.len() - 1;
-    points[last] = [e[0] + dir[0] * end_t, e[1], e[2] + dir[2] * end_t];
-    let (end, back) = (points[last], points[last - 1]);
-    let rise = low[1] - CURB_UNDER / SCALE - end[1];
-    if rise > 0.0 {
-        // A smoothstep's steepest grade is 1.5 times its average.
-        let run = 1.5 * rise / GROUND_SLOPE.to_radians().tan();
-        let lift = RailingLift { end, dir: unit([back[0] - end[0], 0.0, back[2] - end[2]]), rise, run, reach: CURB_COVER / SCALE };
-        *points = lifted(points, &[lift], GROUND_STEP / SCALE);
-        return Some(lift);
+    let foot = [e[0] + dir[0] * foot_t, e[1], e[2] + dir[2] * foot_t];
+    let span = plan_dist(foot, low);
+    let grade = (up[1] - low[1]) / plan_dist(up, low);
+    let steps = (span * SCALE / GROUND_STEP).ceil().max(1.0) as usize;
+    let mut ramp: Vec<V3> = (0..steps)
+        .map(|k| {
+            let u = k as f64 / steps as f64;
+            let p = add(foot, mul(sub(low, foot), u));
+            [p[0], foot[1] + rise * u * u * (3.0 - 2.0 * u) + grade * span * u * u * (u - 1.0), p[2]]
+        })
+        .collect();
+    ramp.push(low);
+    points.extend_from_slice(&ramp);
+    Some(ramp)
+}
+
+/// Each curb rail whose ramp ends on a railing's low end (`curb_lead`) carries on up that railing
+/// as one rail, so the ride has no end at the join for a kart to fall off or a wrench to stand at.
+fn join_railings(rails: &mut Vec<Rail>) {
+    let tops: Vec<(usize, V3)> = rails.iter().enumerate().filter(|(_, r)| r.kind == Kind::Curb).flat_map(|(i, r)| r.riser.iter().map(move |s| (i, s[s.len() - 1]))).collect();
+    let mut joined = vec![];
+    for (i, top) in tops {
+        let ends = |h: &Rail| [h.points[0], h.points[h.points.len() - 1]];
+        let Some(j) = (0..rails.len()).find(|&j| rails[j].kind == Kind::Handrail && !joined.contains(&j) && ends(&rails[j]).contains(&top)) else { continue };
+        let mut up = rails[j].points.clone();
+        if up[0] != top {
+            up.reverse();
+        }
+        let c = &mut rails[i].points;
+        if c[c.len() - 1] == top {
+            c.extend_from_slice(&up[1..]);
+        } else {
+            *c = up[1..].iter().rev().chain(c.iter()).copied().collect();
+        }
+        joined.push(j);
     }
-    None
+    let mut j = 0;
+    rails.retain(|_| {
+        j += 1;
+        !joined.contains(&(j - 1))
+    });
+}
+
+/// Every curb ramp up to a stair railing, from its foot on the curb top, in Wii units.
+pub fn curb_risers(rails: &[Rail]) -> Vec<Vec<V3>> {
+    rails.iter().flat_map(|r| r.riser.iter().cloned()).collect()
 }
 
 /// A grind rail along the middle of every brick curb's top beside the route: wherever a curb
@@ -2197,17 +2235,14 @@ pub fn curbs(tris: &[Tri], k: &kmp::Kmp, rails: &[Rail]) -> Vec<Rail> {
     let railings: Vec<&Rail> = rails.iter().filter(|r| r.kind == Kind::Handrail).collect();
     kept.into_iter()
         .enumerate()
-        .map(|(i, mut points)| {
-            let mut pipe_lifts = vec![];
-            if let Some(l) = curb_lead(&mut points, &railings) {
-                pipe_lifts.push(l);
-            }
+        .map(|(i, points)| {
+            let mut points = chamfered(&points, SCALE);
+            let mut riser = vec![];
+            riser.extend(curb_lead(&mut points, &railings));
             points.reverse();
-            if let Some(l) = curb_lead(&mut points, &railings) {
-                pipe_lifts.push(l);
-            }
+            riser.extend(curb_lead(&mut points, &railings));
             points.reverse();
-            Rail { kind: Kind::Curb, label: format!("curb {i}"), points, curved: false, pipe_lifts }
+            Rail { kind: Kind::Curb, label: format!("curb {i}"), points, curved: false, riser }
         })
         .collect()
 }
@@ -2231,7 +2266,7 @@ pub fn all(model: &brres::Brres, tris: &[Tri], k: &kmp::Kmp, ground: Option<&Gro
             let strips = strips(tris, bar, [t.width as f64, t.height as f64]);
             for (i, row) in strip_rows(&strips).iter().enumerate() {
                 for (k, points) in strip_runs(row).into_iter().enumerate() {
-                    out.push(Rail { kind: Kind::Strip, label: format!("strip line {i} run {k}"), points, curved: false, pipe_lifts: vec![] });
+                    out.push(Rail { kind: Kind::Strip, label: format!("strip line {i} run {k}"), points, curved: false, riser: vec![] });
                 }
             }
         }
@@ -2240,16 +2275,17 @@ pub fn all(model: &brres::Brres, tris: &[Tri], k: &kmp::Kmp, ground: Option<&Gro
         out.extend(handrails(tris));
         for (i, s) in spirals(tris, k).into_iter().enumerate() {
             if let Some(rim) = planter_rim(tris, &s) {
-                out.push(Rail { kind: Kind::Planter, label: format!("spiral {i} planter rim"), points: rim, curved: true, pipe_lifts: vec![] });
+                out.push(Rail { kind: Kind::Planter, label: format!("spiral {i} planter rim"), points: rim, curved: true, riser: vec![] });
             }
             out.extend(spiral_rails(i, &s, tris, ground));
         }
         out.extend(fountain_loops(tris, k).into_iter().map(|(rail, _)| rail));
         let curbs = curbs(tris, k, &out);
         out.extend(curbs);
+        join_railings(&mut out);
     }
-    // Railings take their cuts in `handrails`, where their bars do.
-    for r in out.iter_mut().filter(|r| matches!(r.kind, Kind::Ledge | Kind::Curb)) {
+    // Railings take their cuts in `handrails`, where their bars do, and curbs in `curbs`.
+    for r in out.iter_mut().filter(|r| r.kind == Kind::Ledge) {
         r.points = chamfered(&r.points, SCALE);
     }
     let railings: Vec<Rail> = out.iter().filter(|r| r.kind == Kind::Handrail).cloned().collect();
@@ -2503,7 +2539,7 @@ pub fn fountain_loops(tris: &[Tri], k: &kmp::Kmp) -> Vec<(Rail, Wrench)> {
         let seam = (0..n).max_by(|&a, &b| dot(ahead(a), toward(a)).total_cmp(&dot(ahead(b), toward(b)))).unwrap_or(0);
         ring.rotate_left(seam);
         ring.push(ring[0]);
-        let rail = Rail { kind: Kind::Fountain, label: format!("fountain {i} loop"), points: ring, curved: true, pipe_lifts: vec![] };
+        let rail = Rail { kind: Kind::Fountain, label: format!("fountain {i} loop"), points: ring, curved: true, riser: vec![] };
         let at = add(rail.points[0], [0.0, rail.ride_lift() / SCALE, 0.0]);
         let wrench = Wrench { label: format!("fountain {i} wrench"), at, dir: unit([target[0] - at[0], 0.0, target[2] - at[2]]) };
         out.push((rail, wrench));
@@ -3680,25 +3716,6 @@ pub fn pipe_part(rails: &[Rail], place: &Place, centre: V3) -> Part {
                 rail.points.iter().map(|&p| place.world(p)).collect()
             };
             add_pipe(&w, rail.pipe_center_lift());
-        } else if !rail.pipe_lifts.is_empty() {
-            // Draw a pipe flush under each lifted ramp so it emerges from the brick curb visibly.
-            let n = rail.points.len();
-            let lifted_pt = |i: usize| rail.pipe_lifts.iter().any(|l| l.at(rail.points[i]) > 1e-6);
-            let mut i = 0;
-            while i < n {
-                if !lifted_pt(i) {
-                    i += 1;
-                    continue;
-                }
-                let start = i.saturating_sub(1);
-                while i + 1 < n && lifted_pt(i + 1) {
-                    i += 1;
-                }
-                let end = (i + 1).min(n - 1);
-                let w: Vec<V3> = rail.points[start..=end].iter().map(|&p| place.world(p)).collect();
-                add_pipe(&w, -PIPE_RADIUS);
-                i = end + 1;
-            }
         }
     }
     let mut textures = BTreeMap::new();
@@ -3755,7 +3772,7 @@ pub fn build(romfs: &Path, brres_path: &Path, kmp_path: &Path, at: V3, yaw: f64,
         vec![]
     };
     let mut built = Built { rails, graph, model: None, wrenches, pickups };
-    if built.rails.iter().any(|r| r.has_pipe() || !r.pipe_lifts.is_empty()) {
+    if built.rails.iter().any(Rail::has_pipe) {
         let mut part = pipe_part(&built.rails, &place, at);
         let donor_path = romfs.join(format!("Model/CmnObj_{SHIPPED}.CmnObj_{SHIPPED}_A.bfres.zs"));
         let donor = Donor::load(&donor_path)?;
@@ -3908,7 +3925,7 @@ mod tests {
         let place = Place { origin: [0.0; 3], at: [0.0; 3], yaw: 0.0 };
         let m = 1.0 / SCALE;
         // 300 m straight, then a right angle, then 20 m.
-        let rail = Rail { kind: Kind::Handrail, label: "t".into(), points: vec![[0.0; 3], [300.0 * m, 0.0, 0.0], [300.0 * m, 0.0, 20.0 * m]], curved: false, pipe_lifts: vec![] };
+        let rail = Rail { kind: Kind::Handrail, label: "t".into(), points: vec![[0.0; 3], [300.0 * m, 0.0, 0.0], [300.0 * m, 0.0, 20.0 * m]], curved: false, riser: vec![] };
         let runs = runs(&rail, &place);
         assert_eq!(runs.len(), 2, "split at the corner");
         for r in &runs {
@@ -3930,7 +3947,7 @@ mod tests {
     fn wall_opening_keeps_the_wall_below_a_sloping_rail() {
         let place = Place { origin: [0.0; 3], at: [0.0; 3], yaw: 0.0 };
         let rail = Rail {
-            kind: Kind::Handrail, label: String::new(), curved: false, pipe_lifts: vec![],
+            kind: Kind::Handrail, label: String::new(), curved: false, riser: vec![],
             points: vec![[0.0; 3], [0.0, 5.0 / SCALE, 10.0 / SCALE]],
         };
         for tag in [2u16, 5u16] {
@@ -3961,7 +3978,7 @@ mod tests {
                 let angle = i as f64 * 0.12;
                 [40.0 * angle.cos(), -angle, 40.0 * angle.sin()].map(|x| x / SCALE)
             }).collect();
-            let rail = Rail { kind, label: String::new(), points, curved, pipe_lifts: vec![] };
+            let rail = Rail { kind, label: String::new(), points, curved, riser: vec![] };
             let rails = std::slice::from_ref(&rail);
             let graph = graph_rails(rails, &place);
             let pts = graph[0].array("Points");
@@ -4010,7 +4027,7 @@ mod tests {
     fn pipes_sit_on_their_surface_with_the_ride_along_their_top() {
         let place = Place { origin: [0.0; 3], at: [0.0; 3], yaw: 0.0 };
         let m = 1.0 / SCALE;
-        let rail = Rail { kind: Kind::Ledge, label: "t".into(), points: vec![[0.0; 3], [10.0 * m, 0.0, 0.0]], curved: false, pipe_lifts: vec![] };
+        let rail = Rail { kind: Kind::Ledge, label: "t".into(), points: vec![[0.0; 3], [10.0 * m, 0.0, 0.0]], curved: false, riser: vec![] };
         let part = pipe_part(std::slice::from_ref(&rail), &place, [0.0; 3]);
         let ys: Vec<f64> = part.positions.iter().map(|p| p[1]).collect();
         let (lo, hi) = (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max));
@@ -4058,7 +4075,7 @@ mod tests {
         let place = Place { origin: [0.0; 3], at: [0.0; 3], yaw: 0.0 };
         let rows = strip_rows(&painted_row([0.0; 3], [1.0, 0.0, 0.0], 17));
         assert_eq!(rows.len(), 1);
-        let rails: Vec<Rail> = strip_runs(&rows[0]).into_iter().map(|points| Rail { kind: Kind::Strip, label: "strip".into(), points, curved: false, pipe_lifts: vec![] }).collect();
+        let rails: Vec<Rail> = strip_runs(&rows[0]).into_iter().map(|points| Rail { kind: Kind::Strip, label: "strip".into(), points, curved: false, riser: vec![] }).collect();
         assert_eq!(rails.len(), 1, "one unbroken run along the row");
         let mut level = 0.0;
         for (k, r) in rails.iter().enumerate() {
@@ -4139,7 +4156,7 @@ mod tests {
     fn strip_pipes_sink_into_the_road_with_flush_ride_and_collision() {
         let place = Place { origin: [0.0; 3], at: [0.0; 3], yaw: 0.0 };
         let m = 1.0 / SCALE;
-        let rail = Rail { kind: Kind::Strip, label: "strip".into(), points: vec![[0.0; 3], [12.0 * m, 0.0, 0.0]], curved: false, pipe_lifts: vec![] };
+        let rail = Rail { kind: Kind::Strip, label: "strip".into(), points: vec![[0.0; 3], [12.0 * m, 0.0, 0.0]], curved: false, riser: vec![] };
         let rails = std::slice::from_ref(&rail);
         let part = pipe_part(rails, &place, [0.0; 3]);
         let ys: Vec<f64> = part.positions.iter().map(|p| p[1]).collect();
@@ -4363,7 +4380,7 @@ mod tests {
             }
             // The rails written along the walls stay on them.
             for (kind, wall) in [(Kind::SpiralInner, &s.inner), (Kind::SpiralOuter, &s.tail)].into_iter().filter(|(_, w)| w.len() > 1) {
-                let rail = Rail { kind, label: String::new(), points: wall.clone(), curved: true, pipe_lifts: vec![] };
+                let rail = Rail { kind, label: String::new(), points: wall.clone(), curved: true, riser: vec![] };
                 let p = place(&c);
                 let world: Vec<V3> = wall.iter().map(|&q| p.world(q)).collect();
                 for g in graph_rails(std::slice::from_ref(&rail), &p) {
@@ -4532,7 +4549,7 @@ mod tests {
     #[test]
     fn the_clearance_widens_below_a_rail_and_cuts_floors_along_its_edge() {
         let m = 1.0 / SCALE;
-        let rail = Rail { kind: Kind::Strip, label: "t".into(), points: vec![[0.0, 20.0 * m, 0.0], [50.0 * m, 20.0 * m, 0.0]], curved: false, pipe_lifts: vec![] };
+        let rail = Rail { kind: Kind::Strip, label: "t".into(), points: vec![[0.0, 20.0 * m, 0.0], [50.0 * m, 20.0 * m, 0.0]], curved: false, riser: vec![] };
         let c = Clearance::new(std::slice::from_ref(&rail), 0.0);
         assert!(c.contains([25.0 * m, 20.0 * m, 14.0 * m]));
         assert!(!c.contains([25.0 * m, 20.0 * m, 16.0 * m]));
@@ -4617,7 +4634,7 @@ mod tests {
         println!("spiral {i} planter rim: {} points, {:.1} m round, centre {centre:.0?}, {:.1} m from the axis, top at {:.0}", rim.len(), length(rim) * SCALE, plan_dist(centre, [s.axis[0], 0.0, s.axis[1]]) * SCALE, rim[0][1]);
         // The written curve, pipe and all, stays on the ring's top.
         let p = place(&c);
-        let rail = Rail { kind: Kind::Planter, label: String::new(), points: rim.clone(), curved: true, pipe_lifts: vec![] };
+        let rail = Rail { kind: Kind::Planter, label: String::new(), points: rim.clone(), curved: true, riser: vec![] };
         for g in graph_rails(std::slice::from_ref(&rail), &p) {
             for w in g.array("Points").windows(2) {
                 for t in [0.0, 0.25, 0.5, 0.75] {
@@ -4700,13 +4717,13 @@ mod tests {
         // Nor does it run off the end of the floor.
         assert!(sloped_end(&flat_ground(&[]), [45.0 * m, 3.0 * m, 0.0], dir, 0.0, lift).is_none());
         // A level rail runs down at both ends.
-        let mut rails = vec![Rail { kind: Kind::Ledge, label: String::new(), points: vec![[-10.0 * m, 3.0 * m, 0.0], [10.0 * m, 3.0 * m, 0.0]], curved: false, pipe_lifts: vec![] }];
+        let mut rails = vec![Rail { kind: Kind::Ledge, label: String::new(), points: vec![[-10.0 * m, 3.0 * m, 0.0], [10.0 * m, 3.0 * m, 0.0]], curved: false, riser: vec![] }];
         ground_ends(&mut rails, &flat_ground(&[]), |_, _| true);
         let p = &rails[0].points;
         assert!(p[0][0] < -20.0 * m && p[p.len() - 1][0] > 20.0 * m, "runs from {:.1} to {:.1} m", p[0][0] * SCALE, p[p.len() - 1][0] * SCALE);
         // A pipe resting on the floor gets no run; one 0.2 m over it, out of a hop's reach, does.
         for (y, runs) in [(0.0, false), (0.2, true)] {
-            let mut rails = vec![Rail { kind: Kind::Ledge, label: String::new(), points: vec![[-10.0 * m, y * m, 0.0], [10.0 * m, y * m, 0.0]], curved: false, pipe_lifts: vec![] }];
+            let mut rails = vec![Rail { kind: Kind::Ledge, label: String::new(), points: vec![[-10.0 * m, y * m, 0.0], [10.0 * m, y * m, 0.0]], curved: false, riser: vec![] }];
             ground_ends(&mut rails, &flat_ground(&[]), |_, _| true);
             assert_eq!(rails[0].points.len() > 2, runs, "a pipe {y} m over the floor");
         }
@@ -4796,7 +4813,9 @@ mod tests {
                 for i in 0..n {
                     let s = add(w[0], mul(sub(w[1], w[0]), i as f64 / n as f64));
                     let at = along + dist(w[0], s);
-                    if corners.iter().any(|q| plan_dist(*q, s) * SCALE < 2.0) {
+                    // Past a ramp's foot, the rail rises off the curb and runs on up a railing.
+                    let off = r.riser.iter().any(|q| dot(plan(sub(s, q[0])), plan(sub(q[q.len() - 1], q[0]))) > 0.0);
+                    if off || corners.iter().any(|q| plan_dist(*q, s) * SCALE < 2.0) {
                         continue;
                     }
                     let near: Vec<&&Tri> = tops.iter().filter(|t| plan_tri_seg(&t.v, s, s) * SCALE < 4.0).collect();
@@ -4825,50 +4844,26 @@ mod tests {
         assert!(checked > 500, "{checked} points checked");
     }
 
-    /// Each curb rail that runs on under a railing ends before the railing's low end and below
-    /// it within `HOP_REACH`, the height a hop lifts a kart, and climbs no steeper than
-    /// `GROUND_SLOPE` on the way. Both sides of the entrance stairs up from the lawn have one, and
-    /// Lakitu stays away from both.
+    /// A curb rail that runs on under a railing rises off the curb top to the railing's low end,
+    /// meets the railing's grade there and carries on up it as one rail, no steeper than
+    /// `GROUND_SLOPE`, so the ride has no gap, step or end at the join.
     #[test]
-    fn curb_rails_lead_up_to_the_railings_within_a_hop() {
-        let Some(c) = course() else { return };
-        let kcl = kcl::parse(&std::fs::read(c.dir.join("course.kcl")).unwrap()).unwrap();
-        let ground = Ground::new(&kcl);
-        let rails = course_rails(&c.dir.join("course_model.brres"), &c.kmp, true, true).unwrap();
-        let clear = Clearance::new(&rails, lowest(&kcl));
-        let place = place(&c);
-        let lows: Vec<(&str, V3)> = rails
-            .iter()
-            .filter(|r| r.kind == Kind::Handrail)
-            .map(|r| (r.label.as_str(), *[r.points[0], r.points[r.points.len() - 1]].iter().min_by(|a, b| a[1].total_cmp(&b[1])).unwrap()))
-            .collect();
-        let steep = GROUND_SLOPE.to_radians().tan();
-        let mut led = vec![];
-        for r in rails.iter().filter(|r| r.kind == Kind::Curb) {
-            for w in r.points.windows(2) {
-                let g = (w[1][1] - w[0][1]).abs() / plan_dist(w[0], w[1]);
-                assert!(g <= steep + 1e-9, "{}: a {:.1} degree step at {:.0?}", r.label, g.atan().to_degrees(), w[0]);
-            }
-            let n = r.points.len();
-            for (end, next) in [(r.points[0], r.points[1]), (r.points[n - 1], r.points[n - 2])] {
-                for (label, low) in lows.iter().filter(|(_, l)| plan_dist(*l, end) * SCALE <= 5.0 && l[1] > end[1]) {
-                    let (up, plan_gap) = ((low[1] - end[1]) * SCALE, plan_dist(*low, end) * SCALE);
-                    let ahead = dot(plan(sub(*low, end)), unit(plan(sub(end, next)))) * SCALE;
-                    println!("{} ends {up:.2} m under and {plan_gap:.2} m from {label}'s low end, {ahead:.2} m short of it", r.label);
-                    assert!(up <= HOP_REACH, "{}: {up:.2} m under {label}'s low end", r.label);
-                    assert!(ahead > 0.0 && plan_gap <= CURB_LEAD + CURB_COVER, "{}: ends {ahead:.2} m short of {label}'s low end, {plan_gap:.2} m from it", r.label);
-                    let ride = place.world(end);
-                    let top = collision_tops(std::slice::from_ref(r), &place).iter().flat_map(|t| t.v).map(|p| dist(p, ride)).fold(f64::MAX, f64::min);
-                    assert!(top < PIPE_RADIUS + 0.2, "{}: the road top ends {top:.2} m from the rail's end", r.label);
-                    let floor = ground.floor_below(end, end[1]).unwrap();
-                    assert!(clear.contains([end[0], floor, end[2]]), "{}: Lakitu waits under its end", r.label);
-                    led.push(*low);
-                }
-            }
-        }
-        for (name, foot) in [("left", [-18194.0, 1370.0, -4178.0]), ("right", [-13104.0, 1370.0, -4178.0])] {
-            assert!(led.iter().any(|l| dist(*l, foot) * SCALE < 1.0), "no curb rail leads to the entrance stairs' {name} railing");
-        }
+    fn a_curb_rail_rises_onto_a_railing_as_one_rail() {
+        let m = 1.0 / SCALE;
+        let railing = Rail { kind: Kind::Handrail, label: "railing".into(), points: vec![[0.6 * m, 4.0 * m, 0.0], [0.6 * m, 7.0 * m, -26.0 * m]], curved: false, riser: vec![] };
+        let mut points = vec![[0.0, m, 200.0 * m], [0.0, m, 0.5 * m]];
+        let riser = curb_lead(&mut points, &[&railing]).unwrap();
+        assert_eq!(riser[0][1], m, "the riser starts on the curb top");
+        let mut rails = vec![railing.clone(), Rail { kind: Kind::Curb, label: "curb".into(), points, curved: false, riser: vec![riser] }];
+        join_railings(&mut rails);
+        assert_eq!(rails.len(), 1, "the curb rail and the railing are one rail");
+        let p = &rails[0].points;
+        assert_eq!(p[p.len() - 1], railing.points[1]);
+        let grade = |a: V3, b: V3| ((b[1] - a[1]) / plan_dist(a, b)).atan().to_degrees();
+        assert!(p.windows(2).all(|w| grade(w[0], w[1]).abs() <= GROUND_SLOPE + 1e-9), "a step past {GROUND_SLOPE} degrees");
+        let j = p.iter().position(|q| *q == railing.points[0]).unwrap();
+        let bend = grade(p[j - 1], p[j]) - grade(p[j], p[j + 1]);
+        assert!(bend.abs() < 1.0, "the ride bends {bend:.1} degrees at the join");
     }
     #[test]
     fn a_loop_is_written_smooth_through_its_seam() {
@@ -4879,7 +4874,7 @@ mod tests {
             [r * a.cos(), 300.0, r * a.sin()]
         }).collect();
         points.push(points[0]);
-        let rail = Rail { kind: Kind::Fountain, label: "loop".into(), points, curved: true, pipe_lifts: vec![] };
+        let rail = Rail { kind: Kind::Fountain, label: "loop".into(), points, curved: true, riser: vec![] };
         let graph = graph_rails(std::slice::from_ref(&rail), &place);
         assert_eq!(graph.len(), 1);
         assert_eq!(graph[0].get("IsClosed"), Some(&Byml::Bool(false)));

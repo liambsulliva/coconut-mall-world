@@ -477,6 +477,13 @@ pub fn model(args: &[String]) -> Result<()> {
     // The railings' top bars, in Wii units, so `model` drops the planter flowers that grow through
     // them.
     let railings: Vec<Vec<[f64; 3]>> = rails::handrails(&rails::triangles(&course)).into_iter().map(|r| r.points).collect();
+    // The metal risers that carry the curb rails up to the stair railings' low ends, in world
+    // metres. Only the first railing object draws them.
+    let curb_risers: Vec<Vec<[f64; 3]>> = match &parsed_kmp {
+        Some(k) => rails::curb_risers(&rails::course_rails(Path::new(src), k, true, true)?).into_iter().map(|r| r.into_iter().map(&place).collect()).collect(),
+        None => vec![],
+    };
+    let mut risers_drawn = false;
     let mut parts = vec![];
     // Floor faces (texture, Mix, corners, UVs) and the Wii boost strips, which are dressed in the
     // floor they stand on once every floor is known.
@@ -661,7 +668,10 @@ pub fn model(args: &[String]) -> Result<()> {
                 let (kept, railing_tris) = split_railing_tris(&indices, &obj.uvs, th);
                 indices = kept;
                 let mirror = course_mirrored.get(RAILING_TEX).copied().unwrap_or([false; 2]);
-                let (rp, rn, ruv, ridx) = build_railing_3d(&positions, &obj.uvs, &railing_tris, th, mirror, &railing_lifts);
+                let (mut rp, mut rn, mut ruv, mut ridx) = build_railing_3d(&positions, &obj.uvs, &railing_tris, th, mirror, &railing_lifts);
+                if !std::mem::replace(&mut risers_drawn, true) {
+                    push_curb_risers(&mut rp, &mut rn, &mut ruv, &mut ridx, &curb_risers, th);
+                }
                 if !ridx.is_empty() {
                     let mut shares: [Vec<u32>; 4] = Default::default();
                     for tri in ridx.chunks_exact(3) {
@@ -5609,8 +5619,9 @@ mod tests {
     const DRAWN_RAIL_GAP: f64 = 0.05;
 
     /// Every `RailSlidePath` segment lies on drawn rail geometry along its whole length: the pipe
-    /// mesh (`rails::pipe_part`), a 3D railing's top bar (`build_railing_3d`), or a `line_m`
-    /// balustrade or brick curb. No hidden connector rail or floating ramp rides through empty air.
+    /// mesh (`rails::pipe_part`), a 3D railing's top bar (`build_railing_3d`), a curb ramp's metal
+    /// riser (`push_curb_risers`), or a `line_m` balustrade or brick curb. No hidden connector rail
+    /// or floating ramp rides through empty air.
     #[test]
     fn every_rail_segment_lies_on_drawn_rail_geometry() {
         let Some(s) = stage_build() else { return };
@@ -5638,6 +5649,12 @@ mod tests {
         for t in tris.iter().filter(|t| t.material == "line_m") {
             drawn.push(CollisionTri { v: t.v.map(|p| s.pose.world(p)), tag: 2 });
         }
+        // 4. The metal risers under the curb ramps up to the stair railings.
+        let risers: Vec<Vec<[f64; 3]>> = rails::curb_risers(&s.rails).into_iter().map(|r| r.into_iter().map(|p| s.pose.world(p)).collect()).collect();
+        let (mut rp, mut rn, mut ruv, mut ridx) = (vec![], vec![], vec![], vec![]);
+        push_curb_risers(&mut rp, &mut rn, &mut ruv, &mut ridx, &risers, th);
+        let riser_tris: Vec<CollisionTri> = ridx.chunks_exact(3).map(|c| CollisionTri { v: [rp[c[0] as usize], rp[c[1] as usize], rp[c[2] as usize]], tag: 3 }).collect();
+        drawn.extend(riser_tris);
         let grid = TriGrid::new(&drawn);
         let mut off_rails: Vec<String> = vec![];
         let mut checked = 0usize;
@@ -9015,6 +9032,27 @@ fn push_vertical_post(
     }
     for j in 0..RAILING_POST_SIDES as u32 {
         indices.extend([hub, first + j, first + j + 1]);
+    }
+}
+
+/// Radius of the metal riser under a curb rail's ramp up to a stair railing, in metres: about
+/// a railing's middle bar.
+const RISER_RADIUS: f64 = 0.2;
+/// The silver of `sh_fence`'s vertical posts (column 64 to 70, row 28 to 50), in texels.
+const RISER_SILVER: [f64; 2] = [67.0, 39.0];
+
+/// A silver metal riser under each curb rail ramp in `risers` (world metres, along the ride path
+/// from the ramp's foot on the curb top to the stair railing's low end): a tube in the railing
+/// posts' silver that rises out of the curb top and whose top carries the path up to where the
+/// railing's top bar takes over, at the railing's end post.
+fn push_curb_risers(positions: &mut Vec<[f64; 3]>, normals: &mut Vec<[f64; 3]>, uvs: &mut Vec<[f64; 2]>, indices: &mut Vec<u32>, risers: &[Vec<[f64; 3]>], th: f64) {
+    for r in risers.iter().filter(|r| r.len() >= 2) {
+        let tube: Vec<[f64; 3]> = r.iter().map(|p| [p[0], p[1] - RISER_RADIUS, p[2]]).collect();
+        let first = uvs.len();
+        push_bar_tube(positions, normals, uvs, indices, &tube, &vec![0.0; tube.len() - 1], RISER_RADIUS, (RISER_SILVER[1], RISER_SILVER[1]), th, false);
+        for uv in &mut uvs[first..] {
+            *uv = [RISER_SILVER[0] / 256.0, RISER_SILVER[1] / th];
+        }
     }
 }
 
