@@ -4389,6 +4389,22 @@ mod tests {
         }
         assert!(dropped > 0, "expected flower cutouts on the spiral rails");
         assert!(src_flowers > dropped, "expected flower cutouts outside the spirals to stay");
+        // Liam asked for no flowers along either spiral's run on to the road: the snake round the
+        // outdoor planter and the mall spiral's run at the top.
+        for s in rails::spirals(&rails::triangles(&course), &k) {
+            let rail = spiral_rails.iter().find(|r| r.contains(&s.inner[s.inner.len() / 2])).expect("a spiral's inner rail");
+            let first = rail.iter().zip(&s.inner).take_while(|(a, b)| a == b).count();
+            let last = rail.iter().rev().zip(s.inner.iter().rev()).take_while(|(a, b)| a == b).count();
+            let run = if first > 1 { rail[first - 1..].to_vec() } else { rail[..=rail.len() - last].to_vec() };
+            assert!(run.len() > 1, "a spiral's inner rail doesn't run on to the road");
+            let by_run = course.models.iter().flat_map(|m| m.draws.iter().map(move |d| (&m.objects[d.obj_id as usize], &m.materials[d.mat_id as usize])))
+                .filter(|(_, mat)| mat.textures.iter().any(|t| t == FLOWER_CUTOUT_TEX))
+                .flat_map(|(obj, _)| obj.indices.chunks_exact(3).map(|t| ([0, 1, 2].map(|i| obj.positions[t[i] as usize]), [0, 1, 2].map(|i| obj.uvs[t[i] as usize]))).collect::<Vec<_>>())
+                .filter(|(v, uv)| is_shop2_flower_uv(*uv) && tri_rail_distance(*v, std::slice::from_ref(&run)) <= SPIRAL_FLOWER_CLEARANCE)
+                .collect::<Vec<_>>();
+            println!("{} flower faces by a spiral rail's run on to the road", by_run.len());
+            assert!(by_run.iter().all(|(v, uv)| is_spiral_rail_flower(&spiral_rails, *v, *uv)), "a flower stays by a spiral rail's run on to the road");
+        }
 
         let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-spiral-flowers");
         fs::create_dir_all(&out_dir).unwrap();
@@ -7964,7 +7980,8 @@ const SPIRAL_FLOWER_CLEARANCE: f64 = 3.0;
 /// in `kcl` (`rails::spiral_rails`), where the course has one.
 fn spiral_wall_rails(course: &brres::Brres, k: &kmp::Kmp, kcl: &Path) -> Vec<Vec<[f64; 3]>> {
     let ground = fs::read(kcl).ok().and_then(|raw| kcl::parse(&raw).ok()).map(|t| rails::Ground::new(&t));
-    rails::spirals(&rails::triangles(course), k).iter().enumerate().flat_map(|(i, s)| rails::spiral_rails(i, s, ground.as_ref())).map(|r| r.points).collect()
+    let tris = rails::triangles(course);
+    rails::spirals(&tris, k).iter().enumerate().flat_map(|(i, s)| rails::spiral_rails(i, s, &tris, ground.as_ref())).map(|r| r.points).collect()
 }
 
 /// The steepest a face on a spiral's halfpipe may face up and still be its wall (`tag_halfpipes`):
