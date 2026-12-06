@@ -3042,7 +3042,8 @@ const CLIMB_RUN: usize = 3;
 /// On a `fence`, a railing standing on the floor, the level ground under the ride path may run
 /// on beside it as road, more than a hop (`rails::HOP_REACH`) and no more than `CLIMB_HEIGHT`
 /// below the ride path. The railing is then the wall: its face stands a pipe's radius out, in
-/// front of the bars and posts, from that road up to the lip.
+/// front of the bars and posts, from that road up to the lip. Where that ground isn't road, such
+/// as a grass bed of pickup ground, the climb starts at the drop to road past it, as for any wall.
 fn wall_climb(grid: &TriGrid, tris: &[CollisionTri], p: [f64; 3], out: [f64; 3], fence: bool) -> std::result::Result<(f64, f64, f64), &'static str> {
     let at = |d: f64, y: f64| [p[0] + out[0] * d, y, p[2] + out[2] * d];
     // The highest level ground across the rail at `d` below the ride path, with its tag.
@@ -3081,6 +3082,9 @@ fn wall_climb(grid: &TriGrid, tris: &[CollisionTri], p: [f64; 3], out: [f64; 3],
             // The foot stands on the highest of the floor along it, so no seam in it rises in front of the face.
             let foot = [0.05, 0.4, 0.7, CLIMB_FOOT].into_iter().filter_map(|s| floor(edge + s)).map(|f| f.0).fold(top, f64::max);
             if !road(edge, foot) {
+                if [0.05, 0.4, 0.7, CLIMB_FOOT].into_iter().any(|s| floor(edge + s).is_some_and(|f| !matches!(f.1, 0 | 1 | 3))) {
+                    break;
+                }
                 return Err("no road along the wall's foot");
             }
             if walled(edge) {
@@ -5531,7 +5535,6 @@ mod tests {
     /// no ride point within `offtrack::OFF_ROUTE` of the route on its level needs no way on: the
     /// floor round it is pickup ground. Prints how each rail is reached.
     #[test]
-    #[ignore = "rail-reach in progress: railing 7 unreachable"]
     fn every_rail_can_be_reached_from_the_road() {
         let Some(s) = stage_build() else { return };
         let grid = TriGrid::new(&s.built);
@@ -5612,6 +5615,43 @@ mod tests {
             }
         }
         assert!(stuck.is_empty(), "{} rails can't be reached from the road: {stuck:?}", stuck.len());
+    }
+
+    /// Every route coin (`rails::route_coins`) hangs `rails::COIN_LIFT` over a rail's ride path
+    /// or over floor a kart drives on, never pickup ground, with no wall within half a metre, and
+    /// the course carries no more than `rails::MAX_COURSE_COINS` coins with the halfpipes'.
+    #[test]
+    fn route_coins_hang_over_track_or_a_rail() {
+        let Some(s) = stage_build() else { return };
+        let dir = wii_course_dir().unwrap();
+        let kcl_tris = kcl::parse(&fs::read(dir.join("course.kcl")).unwrap()).unwrap();
+        let model = brres::load(&fs::read(dir.join("course_model.brres")).unwrap()).unwrap();
+        let halfpipe: usize = rails::spirals(&rails::triangles(&model), &s.kmp).iter().flat_map(rails::Spiral::pickups).filter(|(kind, _)| *kind == rails::Pickup::Coins).map(|(_, at)| at.len()).sum();
+        let lines = rails::route_coins(&s.kmp, &kcl_tris, &s.rails, &s.pose, halfpipe);
+        let total = halfpipe + lines.iter().map(|l| l.coins.len()).sum::<usize>();
+        println!("{halfpipe} halfpipe coins, {} route lines, {total} coins in all: {:?}", lines.len(), lines.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
+        assert!(lines.len() >= 8 && total <= rails::MAX_COURSE_COINS, "{} lines, {total} coins", lines.len());
+        let ride: Vec<[f64; 3]> = rails::ride_lines(&s.rails, &s.pose).into_iter().flatten().map(|(p, _)| p).collect();
+        let grid = TriGrid::new(&s.built);
+        for l in &lines {
+            for &c in &l.coins {
+                let foot = [c[0], c[1] - rails::COIN_LIFT, c[2]];
+                let on_rail = ride.iter().any(|&p| dot3(sub3(p, foot), sub3(p, foot)) < 0.6 * 0.6);
+                if !on_rail {
+                    let floor = grid
+                        .near([foot[0], foot[1] - 0.3, foot[2]], [foot[0], foot[1] + 0.3, foot[2]])
+                        .into_iter()
+                        .map(|i| &s.built[i])
+                        .filter(|t| facing_up(&t.v) > 0.7)
+                        .filter_map(|t| height_at(&kcl::Triangle { v: t.v, flag: 0 }, foot[0], foot[2]).filter(|y| (y - foot[1]).abs() <= 0.3).map(|y| (y, t.tag)))
+                        .max_by(|a, b| a.0.total_cmp(&b.0));
+                    let tag = floor.map(|f| f.1);
+                    assert!(tag.is_some_and(|t| matches!(t, 0 | 1 | 3) || phive_writer::is_rail_top(t)), "{}: the coin at {c:.1?} hangs over {tag:?}, not track", l.label);
+                }
+                let wall = grid.near(sub3(c, [0.5; 3]), [c[0] + 0.5, c[1] + 0.5, c[2] + 0.5]).into_iter().find(|&i| facing_up(&s.built[i].v).abs() < 0.7 && point_tri_gap(c, &s.built[i].v) < 0.5);
+                assert!(wall.is_none(), "{}: the coin at {c:.1?} hangs in a wall", l.label);
+            }
+        }
     }
 
     /// Maximum distance in metres between a `RailSlidePath` sample and drawn rail geometry

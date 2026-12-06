@@ -1093,6 +1093,184 @@ pub const PICKUP_IN: f64 = 1.0;
 const COINS: usize = 3;
 const COIN_GAP: f64 = 2.0;
 
+/// How high the coin actor stands over the floor or ride path it marks, in metres: the shipped
+/// coin's `BancTransOffset`, which a placement written straight to `Translate` doesn't get.
+pub const COIN_LIFT: f64 = 1.2;
+/// The most coins the course carries, halfpipe lines and route lines together. Shipped race
+/// files carry 12 to 79, all but a few under 50; Donkey Kong carries 64.
+pub const MAX_COURSE_COINS: usize = 64;
+/// How long, in metres, a side path must run to get a coin line, and how near the racing line in
+/// plan and in height a path runs as one of its lanes rather than a way of its own.
+const SIDE_PATH_MIN: f64 = 20.0;
+const LANE_GAP: f64 = 4.0;
+const LANE_RISE: f64 = 3.0;
+/// How near a wall or other upright face a coin may hang, in metres.
+const COIN_ROOM: f64 = 0.6;
+
+/// One line of coins off the racing line, with what it rewards.
+#[derive(Clone, Debug)]
+pub struct CoinLine {
+    pub label: String,
+    /// The coins in world space, each at its actor's position.
+    pub coins: Vec<V3>,
+}
+
+/// The coin lines that pull karts off the racing line, with `halfpipe` coins already placed:
+/// first a line on the middle of each escalator's, fountain loop's, inner spiral's and grassy
+/// ledge's ride line (one escalator rail each), `COIN_LIFT` over the ride path; then one in the
+/// middle of each side path the enemy route takes, longest first, `COIN_LIFT` over its floor.
+/// A side path is an enemy route group off the shortest lap (`racing_line`) that runs
+/// `SIDE_PATH_MIN` or more and isn't one of the racing line's lanes. Its line takes the first
+/// spot along it, from the middle out, where every coin hangs over solid floor that is track
+/// (`off_track`) with nothing upright within `COIN_ROOM`. Lines stop at `MAX_COURSE_COINS`.
+pub fn route_coins(k: &kmp::Kmp, kcl_tris: &[kcl::Triangle], rails: &[Rail], place: &Place, halfpipe: usize) -> Vec<CoinLine> {
+    let mut out: Vec<CoinLine> = vec![];
+    let mut escalators: Vec<&str> = vec![];
+    for r in rails {
+        if !matches!(r.kind, Kind::Escalator | Kind::Fountain | Kind::SpiralInner | Kind::Ledge) {
+            continue;
+        }
+        if r.kind == Kind::Escalator {
+            let name = r.label.split(" x ").next().unwrap_or(&r.label);
+            if escalators.contains(&name) {
+                continue;
+            }
+            escalators.push(name);
+        }
+        let lines = ride_lines(std::slice::from_ref(r), place);
+        let Some(ride) = lines.iter().max_by_key(|l| l.len()).filter(|l| l.len() > 2 * COINS) else { continue };
+        // Along the ride path itself, so the line follows a curved rail.
+        let path: Vec<V3> = ride.iter().map(|&(p, _)| p).collect();
+        let half = length(&path) / 2.0;
+        let coins = (0..COINS).map(|c| add(point_along(&path, half + (c as f64 - (COINS - 1) as f64 / 2.0) * COIN_GAP).0, [0.0, COIN_LIFT, 0.0])).collect();
+        out.push(CoinLine { label: r.label.clone(), coins });
+    }
+
+    let off = off_track(k, kcl_tris);
+    let lift = COIN_LIFT / SCALE;
+    let upright: Vec<&kcl::Triangle> = kcl_tris.iter().filter(|t| kcl::classify(t.flag).is_some() && up_share(&t.v) < 0.7).collect();
+    let spot = |at: V3, along: V3| -> Option<Vec<V3>> {
+        let coins: Vec<V3> = (0..COINS).map(|c| add(at, mul(along, (c as f64 - (COINS - 1) as f64 / 2.0) * COIN_GAP / SCALE))).collect();
+        coins
+            .iter()
+            .map(|&p| {
+                let y = kcl::floor_at(kcl_tris, p[0], p[2], p[1], LANE_RISE / SCALE)?;
+                let (floor, coin) = ([p[0], y, p[2]], [p[0], y + lift, p[2]]);
+                (!off(floor) && !upright.iter().any(|t| point_tri_dist(coin, &t.v) * SCALE < COIN_ROOM)).then_some(coin)
+            })
+            .collect()
+    };
+    let pts: Vec<V3> = k.rows("ENPT").iter().map(|r| kmp::vec3(r, "pos")).collect();
+    let groups = k.rows("ENPH");
+    let poly = |g: usize| -> Vec<V3> {
+        let (s, n) = (groups[g]["start"][0] as usize, groups[g]["length"][0] as usize);
+        pts[s..(s + n).min(pts.len())].to_vec()
+    };
+    let main = racing_line(k);
+    let main_pts: Vec<V3> = main.iter().flat_map(|&g| poly(g)).collect();
+    let near_main = |p: V3| main_pts.windows(2).any(|w| {
+        let (t, d) = plan_closest(p, w[0], w[1]);
+        d * SCALE <= LANE_GAP && (p[1] - (w[0][1] + t * (w[1][1] - w[0][1]))).abs() * SCALE <= LANE_RISE
+    });
+    let mut sides: Vec<(f64, usize)> = (0..groups.len())
+        .filter(|g| !main.contains(g))
+        .map(|g| (length(&poly(g)) * SCALE, g))
+        .filter(|&(len, g)| len >= SIDE_PATH_MIN && !poly(g).iter().all(|&p| near_main(p)))
+        .collect();
+    sides.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (len, g) in sides {
+        let p = poly(g);
+        let found = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8].iter().find_map(|f| {
+            let (at, next) = point_along(&p, f * len / SCALE);
+            let along = unit([p[next.min(p.len() - 1)][0] - p[next - 1][0], 0.0, p[next.min(p.len() - 1)][2] - p[next - 1][2]]);
+            spot(at, along)
+        });
+        if let Some(coins) = found {
+            out.push(CoinLine { label: format!("enemy route group {g}"), coins: coins.into_iter().map(|c| place.world(c)).collect() });
+        }
+    }
+    let room = MAX_COURSE_COINS.saturating_sub(halfpipe) / COINS;
+    out.truncate(room);
+    out
+}
+
+/// The enemy route groups of the shortest lap, from group 0 round to it again: the racing line.
+pub fn racing_line(k: &kmp::Kmp) -> Vec<usize> {
+    let pts: Vec<V3> = k.rows("ENPT").iter().map(|r| kmp::vec3(r, "pos")).collect();
+    let groups = k.rows("ENPH");
+    let next = |g: usize| -> Vec<usize> { groups[g]["next"].iter().map(|&x| x as usize).filter(|&x| x < groups.len()).collect() };
+    let first = |g: usize| pts[groups[g]["start"][0] as usize];
+    let last = |g: usize| pts[(groups[g]["start"][0] + groups[g]["length"][0]) as usize - 1];
+    let cost = |g: usize, h: usize| {
+        let (s, n) = (groups[g]["start"][0] as usize, groups[g]["length"][0] as usize);
+        length(&pts[s..s + n]) + dist(last(g), first(h))
+    };
+    // Dijkstra from the start of group 0 to the start of group 0 round the lap.
+    let mut best = vec![f64::MAX; groups.len() + 1];
+    let mut from = vec![usize::MAX; groups.len() + 1];
+    let mut done = vec![false; groups.len() + 1];
+    best[0] = 0.0;
+    loop {
+        let Some(g) = (0..groups.len()).filter(|&g| !done[g] && best[g] < f64::MAX).min_by(|&a, &b| best[a].total_cmp(&best[b])) else { break };
+        done[g] = true;
+        for h in next(g) {
+            let (slot, c) = (if h == 0 { groups.len() } else { h }, best[g] + cost(g, h));
+            if c < best[slot] {
+                best[slot] = c;
+                from[slot] = g;
+            }
+        }
+    }
+    let mut line = vec![];
+    let mut at = groups.len();
+    while from[at] != usize::MAX {
+        at = from[at];
+        line.push(at);
+        if at == 0 {
+            break;
+        }
+    }
+    line.reverse();
+    line
+}
+
+/// The share of a face's normal that points up or down.
+fn up_share(v: &[V3; 3]) -> f64 {
+    let n = cross(sub(v[1], v[0]), sub(v[2], v[0]));
+    n[1].abs() / dot(n, n).sqrt().max(1e-12)
+}
+
+/// How far point `p` lies from triangle `v`.
+pub fn point_tri_dist(p: V3, v: &[V3; 3]) -> f64 {
+    let [a, b, c] = *v;
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
+    let closest = if d1 <= 0.0 && d2 <= 0.0 {
+        a
+    } else {
+        let bp = sub(p, b);
+        let (d3, d4) = (dot(ab, bp), dot(ac, bp));
+        let cp = sub(p, c);
+        let (d5, d6) = (dot(ab, cp), dot(ac, cp));
+        let (vc, vb, va) = (d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4);
+        if d3 >= 0.0 && d4 <= d3 {
+            b
+        } else if d6 >= 0.0 && d5 <= d6 {
+            c
+        } else if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+            add(a, mul(ab, d1 / (d1 - d3)))
+        } else if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+            add(a, mul(ac, d2 / (d2 - d6)))
+        } else if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+            add(b, mul(sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6))))
+        } else {
+            let den = 1.0 / (va + vb + vc);
+            add(a, add(mul(ab, vb * den), mul(ac, vc * den)))
+        }
+    };
+    dist(p, closest)
+}
+
 /// The rim of the grass planter inside a spiral's loop, at its foot: the flat `line_m` ring
 /// around the lowest grass there, as a loop along the middle of the ring's top, open by 1 m.
 /// The grass must lie inside the inner wall's circle and below its lowest point.
@@ -3215,8 +3393,10 @@ fn climb_pairs(climbs: &[Vec<[Option<Climb>; 2]>]) -> impl Iterator<Item = (Clim
 /// Clears the way up each wall in `climbs`: every face from just over the floor at its foot to
 /// `CLIMB_ROOM` over the ride path, and from the ride path to `CLIMB_ROOM` past the climb face.
 /// Steps, panels, posts, kerbs, plants and invisible walls there would catch a kart on its way up.
+/// Pickup ground (tag 6) stays, such as a grass bed behind a railing's climb face, so Lakitu
+/// still waits there.
 pub fn open_climbs(tris: &mut Vec<crate::phive_writer::CollisionTri>, climbs: &[Vec<[Option<Climb>; 2]>]) {
-    open(tris, &climb_openings(climbs), |_| true);
+    open(tris, &climb_openings(climbs), |t| t.tag != 6);
 }
 
 /// Whether `open_climbs` clears a point.
@@ -3767,7 +3947,14 @@ pub fn build(romfs: &Path, brres_path: &Path, kmp_path: &Path, at: V3, yaw: f64,
     let wrenches = course_wrenches(brres_path, &k, &rails)?.iter().map(|w| { let (_, at, rot) = wrench_pose(w, &place); (at, rot) }).collect();
     let pickups = if wii {
         let tris = triangles(&brres::load(&std::fs::read(brres_path)?)?);
-        spirals(&tris, &k).iter().flat_map(Spiral::pickups).flat_map(|(kind, at)| at.into_iter().map(move |p| (kind.actor(), place.world(p)))).collect()
+        let mut pickups: Vec<(&'static str, V3)> = spirals(&tris, &k).iter().flat_map(Spiral::pickups).flat_map(|(kind, at)| at.into_iter().map(move |p| (kind.actor(), place.world(p)))).collect();
+        let halfpipe = pickups.iter().filter(|p| p.0 == Pickup::Coins.actor()).count();
+        let kcl_tris = kcl::parse(&std::fs::read(brres_path.with_file_name("course.kcl"))?)?;
+        for l in route_coins(&k, &kcl_tris, &rails, &place, halfpipe) {
+            println!("coins: a line of {} on {}", l.coins.len(), l.label);
+            pickups.extend(l.coins.into_iter().map(|p| (Pickup::Coins.actor(), p)));
+        }
+        pickups
     } else {
         vec![]
     };
