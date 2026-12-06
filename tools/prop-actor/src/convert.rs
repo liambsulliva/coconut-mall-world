@@ -197,13 +197,6 @@ pub fn textures(args: &[String]) -> Result<()> {
             total_raw += raw.len();
         }
         if wii_name == GLASS_TEX {
-            // The Wii glass texture is a painted sky standing in for reflections; the glass is an
-            // even teal tint instead.
-            let xlu: Vec<u8> = img.rgba.chunks_exact(4).flat_map(|_| GLASS_TINT).collect();
-            let name = switch_tex_name(wii_name, "Xlu");
-            let raw = bntx_writer::build_format(&name, img.width, img.height, &xlu, true, [2, 3, 4, 5], bntx_writer::Format::Rgba8);
-            write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
-            total_raw += raw.len();
             // Glass that karts drive on keeps the painted sky, which reads as glass from above,
             // and lets the route below show through at `GLASS_FLOOR_ALPHA`.
             let floor: Vec<u8> = img.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], GLASS_FLOOR_ALPHA]).collect();
@@ -211,7 +204,8 @@ pub fn textures(args: &[String]) -> Result<()> {
             let raw = bntx_writer::build_format(&name, img.width, img.height, &floor, true, [2, 3, 4, 5], bntx_writer::Format::Rgba8);
             write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
             total_raw += raw.len();
-            // Shop windows take the clear glass's teal at `GLASS_WINDOW_ALPHA`.
+            // The Wii glass texture is a painted sky standing in for reflections; skylights and
+            // shop windows take an even teal tint at `GLASS_WINDOW_ALPHA` instead.
             let window: Vec<u8> = img.rgba.chunks_exact(4).flat_map(|_| [GLASS_TINT[0], GLASS_TINT[1], GLASS_TINT[2], GLASS_WINDOW_ALPHA]).collect();
             let name = switch_tex_name(wii_name, "Window");
             let raw = bntx_writer::build_format(&name, img.width, img.height, &window, true, [2, 3, 4, 5], bntx_writer::Format::Rgba8);
@@ -409,9 +403,6 @@ pub fn model(args: &[String]) -> Result<()> {
         return Err(format!("{} has no material {glass}", glass_path.display()).into());
     }
     donor.extra.push(glass_model);
-    if glass == "Mt_Sun" {
-        donor.params.insert(glass.clone(), vec![(SUN_OPACITY_PARAM, GLASS_OPACITY)]);
-    }
     let floor_glass_path = donor_file(&romfs, &floor_glass_donor);
     let floor_glass_model = Donor::load(&floor_glass_path)?;
     if !floor_glass_model.materials.contains_key(&floor_glass) {
@@ -737,23 +728,22 @@ pub fn model(args: &[String]) -> Result<()> {
                 }
             }
 
-            // Skylights and shop windows draw in the shipped `--glass-material`, which casts no
-            // shadow, so the sun reaches the floors under them. The painted skies (`keshiki_m`) the
-            // Wii lays over its skylights become the same glass, with the real sky behind it. Glass
-            // that karts drive on draws in `--floor-glass-material` (`glass_kinds`).
+            // Skylights, shop windows and glass that karts drive on draw in
+            // `--floor-glass-material`, whose copies cast no shadow, so the sun reaches the floors
+            // under them. The painted skies (`keshiki_m`) the Wii lays over its skylights become
+            // the same glass, with the real sky behind it (`glass_kinds`).
             if mat.name == "glass_m" || mat.name == "keshiki_m" {
                 let tris: Vec<&[u32]> = indices.chunks_exact(3).collect();
                 let wii: Vec<[[f64; 3]; 3]> = tris.iter().map(|t| [0, 1, 2].map(|i| obj.positions[t[i] as usize])).collect();
                 let placed: Vec<[[f64; 3]; 3]> = tris.iter().map(|t| [0, 1, 2].map(|i| positions[t[i] as usize])).collect();
-                let (mut sky, mut floor, mut window, mut rest): (Vec<&[u32]>, Vec<&[u32]>, Vec<&[u32]>, Vec<&[u32]>) = (vec![], vec![], vec![], vec![]);
+                let (mut floor, mut window, mut rest): (Vec<&[u32]>, Vec<&[u32]>, Vec<&[u32]>) = (vec![], vec![], vec![]);
                 for ((t, kind), v) in tris.into_iter().zip(glass_kinds(&route, &mat.name, &wii, &placed)).zip(&wii) {
                     match kind {
-                        GlassKind::Clear => sky.push(t),
+                        GlassKind::Clear => window.push(t),
                         GlassKind::Floor => {
                             floor.push(t);
                             floor_glass_faces.push(*v);
                         }
-                        GlassKind::Window => window.push(t),
                         GlassKind::Solid => rest.push(t),
                     }
                 }
@@ -780,26 +770,6 @@ pub fn model(args: &[String]) -> Result<()> {
                         material: format!("{}_{k}_floor", mat.name),
                         donor_material: floor_glass.clone(),
                         textures: BTreeMap::from([("_a0".to_string(), switch_tex_name(GLASS_TEX, "Floor")), ("_n0".to_string(), flat_nrm.clone())]),
-                        positions,
-                        normals,
-                        uvs,
-                        uv1: vec![],
-                        indices,
-                    });
-                }
-                if !sky.is_empty() {
-                    let mut tris: Vec<u32> = sky.concat();
-                    if mat.double_sided {
-                        for tri in &sky {
-                            tris.extend([tri[0], tri[2], tri[1]]);
-                        }
-                    }
-                    let (positions, normals, uvs, indices) = subset(&positions, &normals, &uvs, &tris);
-                    parts.push(Part {
-                        name: format!("{}_{k}_{}_clear", m.name, obj.name),
-                        material: format!("{}_{k}_clear", mat.name),
-                        donor_material: glass.clone(),
-                        textures: BTreeMap::from([("_a0".to_string(), switch_tex_name(GLASS_TEX, "Xlu"))]),
                         positions,
                         normals,
                         uvs,
@@ -3852,6 +3822,31 @@ pub(crate) fn wii_course_dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// The skylights draw where the Wii has them, facing down into the mall, in a glass that
+    /// stays put: no glass copies the sun's billboard (`drive_billboard_type` 2).
+    #[test]
+    fn skylights_draw_in_place_over_the_mall() {
+        let (Some(dir), Some(romfs)) = (wii_course_dir(), crate::stage_ui::tests::romfs()) else { return };
+        let out = env::temp_dir().join(format!("prop-actor-skylight-{}.bfres", std::process::id()));
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        let args = [path(&dir.join("course_model.brres")), path(&out), "CmnObj_Test".into(), "CmnObj_Test_A".into(), "--kmp".into(), path(&dir.join("course.kmp")), "--romfs".into(), path(&romfs)];
+        model(&args).unwrap();
+        let raw = fs::read(&out).unwrap();
+        fs::remove_file(&out).unwrap();
+        let built = Donor::new(raw.clone()).unwrap();
+        let glass = switch_tex_name(GLASS_TEX, "");
+        let mut overhead = 0;
+        for s in mkwtrack::bfres::load_model(&raw).unwrap().parts.iter().filter(|s| built.textures(&s.material).iter().any(|t| t.starts_with(&glass))) {
+            assert_eq!(built.option(&s.material, "drive_billboard_type").as_deref(), Some("0"), "{}", s.material);
+            overhead += s.indices.chunks_exact(3).filter(|t| {
+                let v = [0, 1, 2].map(|i| s.positions[t[i] as usize].map(f64::from));
+                v.iter().all(|p| p[1] > 60.0) && face_normal(v[0], v[1], v[2])[1] < -0.5
+            }).count();
+        }
+        // The atrium's arched roof (12 faces) and the flat skylights over the far halls.
+        assert!(overhead >= 24, "{overhead} glass faces look down from the roof");
+    }
+
     #[test]
     fn the_route_floor_is_never_rescue() {
         // A floor at y 0 under a Wii fall plane at y 100, both 1000 units square.
@@ -5390,14 +5385,11 @@ fn face_class(light: &Lighting, v: [[f64; 3]; 3]) -> u8 {
     (0..4u8).max_by_key(|&k| (count[k as usize], k == light.class(centre))).unwrap_or(0)
 }
 const GLASS_TEX: &str = "sh_glass";
-/// The glass tint (RGBA): cool teal, at full alpha, since Mt_Sun cuts away texels whose alpha is
-/// below its threshold. The opacity is `GLASS_OPACITY`.
-const GLASS_TINT: [u8; 4] = [170, 212, 216, 255];
+/// The clear glass tint: cool teal, at `GLASS_WINDOW_ALPHA`.
+const GLASS_TINT: [u8; 3] = [170, 212, 216];
 /// Byte offset of what looks like Mt_Sun's opacity in its shader parameters: 1 as shipped, and the
 /// slot the rainbow pipe animates to fade in.
 const SUN_OPACITY_PARAM: usize = 0x2c;
-/// About half opaque, like the Wii's glass: what is behind it reads, but dimly.
-const GLASS_OPACITY: f32 = 0.56;
 /// The Wii skylight shaft texture, its warm white, and the shafts' peak opacity and glow (the
 /// share of `SHAFT_TINT` in their emission) on the glass material.
 const SHAFT_TEX: &str = "sh_spot";
@@ -5487,24 +5479,22 @@ fn draws_as_clear_glass(material: &str, v: [[f64; 3]; 3]) -> bool {
 /// How a glass or painted-sky face draws.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum GlassKind {
-    /// In `--glass-material` (Mt_Sun), with the clear tint.
+    /// Skylights and windows: in `--floor-glass-material`, the clear tint at `GLASS_WINDOW_ALPHA`.
     Clear,
     /// In `--floor-glass-material`, the painted sky at `GLASS_FLOOR_ALPHA`.
     Floor,
-    /// A shop window (`shop_windows`): in `--floor-glass-material`, the clear tint at
-    /// `GLASS_WINDOW_ALPHA`.
-    Window,
     /// In the opaque course material, like the fountain floor.
     Solid,
 }
 
 /// How each of one material's faces draws (`wii` in Wii units, `placed` as the model places
-/// them). Mt_Sun is a sun's material, a billboard (`drive_billboard_type` 2) that draws among the
-/// far scenery (`drive_enable_render_far` 1): skylights show against the sky, but the glass ramp up
-/// to the jump toward the THANK YOU arch vanished over the parking lot. So the glass floors karts
-/// drive on (`glass_floors`), and the clear glass under them (the slab's sides and underside), take
-/// the floor glass, which draws with the course. Shop windows vanished the same way into the
-/// shops behind them, so they take that donor too.
+/// them). All glass draws in the floor glass donor, which draws with the course. Mt_Sun, the
+/// `--glass-material`, is a sun's billboard (`drive_billboard_type` 2) drawn among the far scenery
+/// (`drive_enable_render_far` 1): it turned each pane to face the camera, so the atrium's skylight
+/// was missing overhead and its turned panes cut across the shop windows in tinted wedges, and the
+/// glass ramp up to the THANK YOU arch vanished over the parking lot. The glass floors karts drive
+/// on (`glass_floors`), and the clear glass under them (the slab's sides and underside), keep the
+/// painted sky.
 fn glass_kinds(route: &[[f64; 3]], material: &str, wii: &[[[f64; 3]; 3]], placed: &[[[f64; 3]; 3]]) -> Vec<GlassKind> {
     let floors: Vec<usize> = if material == "glass_m" {
         glass_floors(route, wii).into_iter().enumerate().filter(|&(i, f)| f && is_clear_glass(material, placed[i])).map(|(i, _)| i).collect()
@@ -5520,52 +5510,17 @@ fn glass_kinds(route: &[[f64; 3]], material: &str, wii: &[[[f64; 3]; 3]], placed
             (plane_y - GLASS_UNDER_REACH..plane_y).contains(&c[1]) && xz_distance_to_triangle(f, [c[0], c[2]]) <= GLASS_EDGE_REACH
         })
     };
-    let windows = if material == "glass_m" { shop_windows(placed) } else { vec![false; placed.len()] };
     (0..wii.len())
         .map(|i| {
             if !draws_as_clear_glass(material, placed[i]) {
                 GlassKind::Solid
             } else if material == "glass_m" && (floors.contains(&i) || under_floor(&wii[i])) {
                 GlassKind::Floor
-            } else if windows[i] {
-                GlassKind::Window
             } else {
                 GlassKind::Clear
             }
         })
         .collect()
-}
-
-/// Which of `faces` (placed, in metres) are shop windows: upright sheets, faces joined across
-/// shared edges, one storey tall (`SHOP_WINDOW_RISE`). The mall's outer windows rise two storeys,
-/// and the balcony rails and display cases a few metres.
-fn shop_windows(faces: &[[[f64; 3]; 3]]) -> Vec<bool> {
-    let upright: Vec<bool> = faces.iter().map(|v| face_normal(v[0], v[1], v[2])[1].abs() < 0.5).collect();
-    let shared = |a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]| a.iter().filter(|p| b.iter().any(|q| (0..3).all(|k| (p[k] - q[k]).abs() < 0.02))).count();
-    let mut sheet = vec![usize::MAX; faces.len()];
-    let mut rise = vec![];
-    for s in 0..faces.len() {
-        if !upright[s] || sheet[s] != usize::MAX {
-            continue;
-        }
-        let id = rise.len();
-        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
-        let mut stack = vec![s];
-        sheet[s] = id;
-        while let Some(i) = stack.pop() {
-            for p in faces[i] {
-                (lo, hi) = (lo.min(p[1]), hi.max(p[1]));
-            }
-            for j in 0..faces.len() {
-                if upright[j] && sheet[j] == usize::MAX && shared(&faces[i], &faces[j]) >= 2 {
-                    sheet[j] = id;
-                    stack.push(j);
-                }
-            }
-        }
-        rise.push(hi - lo);
-    }
-    sheet.iter().map(|&id| id != usize::MAX && SHOP_WINDOW_RISE.contains(&rise[id])).collect()
 }
 
 /// Whether a `water_m` face (`v`, in Wii units) is the still Wii water in the middle of the second
@@ -5651,9 +5606,6 @@ fn is_railing_flower(railings: &[Vec<[f64; 3]>], v: [[f64; 3]; 3], uv: [[f64; 2]
     is_fence_flower_uv(uv) && tri_rail_distance(v, railings) <= RAILING_FLOWER_REACH
 }
 
-/// How tall a shop window's sheet stands, in metres: the shopfronts run 12 to 19 m.
-const SHOP_WINDOW_RISE: std::ops::RangeInclusive<f64> = 8.0..=20.0;
-
 /// How far outside a glass floor's outline, across XZ, the centre of glass below it may lie and
 /// still count as under it, in Wii units: the centre of a side face lies on the outline.
 const GLASS_EDGE_REACH: f64 = 2.0;
@@ -5727,8 +5679,9 @@ const GLASS_FLOOR_ALPHA: u8 = 179;
 /// flashed between a lit, see-through teal and a shaded one that read as solid. Our copies cast
 /// none, as the Wii glass and Mt_Sun cast none.
 const GLASS_SHADOW: (&str, &str) = ("gsys_dynamic_depth_shadow", "0");
-/// The shop windows' alpha: 60% opaque, so the window reads as a sheet of glass with the shop
-/// behind it. In Mt_Sun at `GLASS_OPACITY` they were all but invisible.
+/// The clear glass's alpha: 60% opaque, so a skylight or shop window reads as a sheet of glass
+/// with the sky or the shop behind it. In Mt_Sun at about half opacity windows were all but
+/// invisible.
 const GLASS_WINDOW_ALPHA: u8 = 153;
 
 /// A floor glass donor must blend (`gsys_render_state_mode` translucent), draw with the course
