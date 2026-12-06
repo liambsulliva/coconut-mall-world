@@ -2533,23 +2533,29 @@ const WRENCH_RECT: ([f32; 2], [f32; 2]) = ([0.0, 0.0], [0.5, 0.5]);
 const END_LOOK: f64 = 6.0;
 /// The deepest drop off a rail end, in metres, that still lands on floor.
 const END_DROP: f64 = 12.0;
+/// The deepest drop, in metres, to the route a dead end's wrench aims at. Upper balconies
+/// sit up to 29 m over the track below.
+const END_AIM_DROP: f64 = 30.0;
 /// How far from a dead end in plan, in metres, the route a wrench aims at lies.
 const END_AIM: (f64, f64) = (6.0, 60.0);
 /// How far a dead end's wrench turns a kart, in degrees. It turns at least the first, so the
 /// route is off to the side, and at most the second, which sends a kart running into a pillar
 /// back over the road beside it.
 const END_TURN: (f64, f64) = (20.0, 135.0);
+/// The furthest `end_sweep` turns a kart, in degrees, when no route point lines up: nearly back
+/// the way it came, as at the high balcony end of railing 8, where only a throw back along the
+/// balcony lands.
+const END_SWEEP_TURN: f64 = 165.0;
 /// How far out along a wrench's throw, in metres, a kart lands. Every point from the first to the
 /// second must lie over track, with no wall on the way (`every_wrench_throw_lands_on_track`).
 pub const THROW_LANDING: (usize, usize) = (4, 20);
 /// How far out from a rail, in metres, its own wall reaches, which `open_rail_walls` cuts above
 /// it: walls nearer than this don't block the way off it.
 pub const END_CLEAR: f64 = 1.0;
-/// How far back from a dead end along its rail, in metres, the wrench's rail starts.
+/// How far back from a dead end along its rail, in metres, the wrench's rail starts, and the
+/// farthest it may step back to clear a corner wall or off-track strip beside the end.
 const END_BACK: f64 = 3.0;
-/// The least room between a wrench's rail and the floor under it, in metres. The wrench stands
-/// 0.25 m below its rail, which leaves a kart on the floor about 1.5 m under it.
-const WRENCH_HEADROOM: f64 = 2.0;
+const END_BACK_MAX: f64 = 12.0;
 
 /// A wrench on a grind rail: its own rail starts on the grind rail's ride path at `at` and
 /// climbs away along `dir`, so a kart grinding into it leaves the way `dir` points.
@@ -2743,10 +2749,13 @@ fn back_from_end(points: &[V3], back: f64) -> (V3, V3) {
 /// the wrench that turns a kart off it towards the route. A dead end has a wall across the way
 /// on within `END_LOOK`, or no floor within `END_DROP` below the way on,
 /// or only floor that `off` calls off the track. Its wrench starts
-/// `END_BACK` back along the rail and aims at the route point from `END_AIM` away and at most
-/// `END_DROP` down that needs the least turn, between `END_TURN`. The way there has no
-/// wall in it and lands on track all through `THROW_LANDING`, and the wrench has
-/// `WRENCH_HEADROOM` under it. An end in the floor, or the end of a closed ring, is no dead end.
+/// `END_BACK` back along the rail, stepping back a metre at a time up to `END_BACK_MAX` until a
+/// throw fits, and aims at the route point from `END_AIM` away and at most
+/// `END_AIM_DROP` down that needs the least turn, between `END_TURN`, or else the turn from
+/// `end_sweep` nearest the closest route point. The way there has no
+/// wall in it and lands on track all through `THROW_LANDING`. The wrench stands upright on its
+/// rail (`wrench_pose`), so a low rim such as a fountain's takes one as well as a balcony does.
+/// An end in the floor, or the end of a closed ring, is no dead end.
 /// The walls include the drawn ones `Ground::with_stage` adds. A `dropped` end is a dead end
 /// whatever lies ahead (`spiral_drop`).
 pub fn end_wrench(label: &str, points: &[V3], lift: f64, dropped: bool, ground: &Ground, route: &[V3], off: &dyn Fn(V3) -> bool) -> EndCheck {
@@ -2769,38 +2778,7 @@ pub fn end_wrench(label: &str, points: &[V3], lift: f64, dropped: bool, ground: 
     if !walled && on_track && !dropped {
         return check(None, "track straight on");
     }
-    let (p, d) = back_from_end(points, END_BACK / SCALE);
-    let at = add(p, mul(up_of(d), lift));
     let yaw = |v: V3| v[0].atan2(v[2]);
-    let turn = |v: V3| ((yaw(v) - yaw(out) + 3.0 * std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI).to_degrees();
-    // The least room under the wrench's rail, in metres, past the rail's own wall.
-    let headroom = |dir: V3| {
-        let (climb, run) = (WRENCH_RAIL.1.to_radians(), WRENCH_RAIL.0 * WRENCH_RAIL.1.to_radians().cos());
-        (0..=6)
-            .map(|k| END_CLEAR + (run - END_CLEAR) * k as f64 / 6.0)
-            .filter_map(|x| ground.floor_below(add(at, mul(dir, x / SCALE)), at[1]).map(|f| (at[1] - f) * SCALE + x * climb.tan()))
-            .fold(f64::MAX, f64::min)
-    };
-    let (band_lo, band_hi) = (at[1] - 0.5 / SCALE, at[1] + 2.0 / SCALE);
-    // Whether a kart thrown along `v` lands on track from the first to the last of `THROW_LANDING`.
-    let lands = |v: V3| {
-        let mut prev = add(at, mul(v, END_CLEAR / SCALE));
-        (THROW_LANDING.0..=THROW_LANDING.1).all(|s| {
-            let p = add(at, mul(v, s as f64 / SCALE));
-            let clear = !ground.blocked(prev, p, band_lo, band_hi);
-            prev = p;
-            clear && ground.floor_below(p, at[1]).is_some_and(|y| !off([p[0], y, p[2]]))
-        })
-    };
-    let aims: Vec<(V3, V3)> = route
-        .iter()
-        .filter(|q| (END_AIM.0..=END_AIM.1).contains(&(plan_dist(**q, at) * SCALE)) && q[1] <= at[1] + 1.0 / SCALE && (at[1] - q[1]) * SCALE <= END_DROP)
-        .map(|q| (*q, unit([q[0] - at[0], 0.0, q[2] - at[2]])))
-        .filter(|(_, v)| (END_TURN.0..=END_TURN.1).contains(&turn(*v).abs()))
-        .filter(|(q, v)| !ground.blocked(add(at, mul(*v, END_CLEAR / SCALE)), *q, band_lo, band_hi))
-        .collect();
-    let roomy: Vec<&(V3, V3)> = aims.iter().filter(|(_, v)| headroom(*v) >= WRENCH_HEADROOM).collect();
-    let best = roomy.iter().filter(|(_, v)| lands(*v)).min_by(|a, b| turn(a.1).abs().total_cmp(&turn(b.1).abs()));
     let ahead_why = if walled {
         "wall ahead"
     } else if floor.is_none() {
@@ -2810,15 +2788,93 @@ pub fn end_wrench(label: &str, points: &[V3], lift: f64, dropped: bool, ground: 
     } else {
         "off-track ground ahead"
     };
-    match best {
-        None if aims.is_empty() => check(None, &format!("{ahead_why}, but no route in reach off to the side")),
-        None if roomy.is_empty() => check(None, &format!("{ahead_why}, but a wrench would stand in the road")),
-        None => check(None, &format!("{ahead_why}, but no throw towards the route lands on track")),
-        Some(&&(q, v)) => check(
-            Some(Wrench { label: format!("{label} wrench"), at, dir: v }),
-            &format!("{ahead_why}; route {:.0} m off, turning {:.0} deg, {:.1} m over the floor", plan_dist(q, at) * SCALE, turn(v), headroom(v).min(99.0)),
-        ),
+    let near_route = |at: V3| {
+        route
+            .iter()
+            .filter(move |q| (END_AIM.0..=END_AIM.1).contains(&(plan_dist(**q, at) * SCALE)) && q[1] <= at[1] + 1.0 / SCALE && (at[1] - q[1]) * SCALE <= END_AIM_DROP)
+    };
+    let max_back = (length(points) * SCALE * 0.5).min(END_BACK_MAX).max(END_BACK);
+    let mut saw_aim = false;
+    let mut back_m = END_BACK;
+    while back_m <= max_back + 1e-6 {
+        let (p, d) = back_from_end(points, back_m / SCALE);
+        let at = add(p, mul(up_of(d), lift));
+        let out_at = unit([d[0], 0.0, d[2]]);
+        let turn = |v: V3| ((yaw(v) - yaw(out_at) + 3.0 * std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI).to_degrees();
+        let headroom = |dir: V3| wrench_headroom(ground, at, dir);
+        let lands = |v: V3| throw_lands(ground, off, at, v);
+        let (band_lo, band_hi) = (at[1] - 0.5 / SCALE, at[1] + 2.0 / SCALE);
+        let aims: Vec<(V3, V3)> = near_route(at)
+            .map(|q| (*q, unit([q[0] - at[0], 0.0, q[2] - at[2]])))
+            .filter(|(_, v)| (END_TURN.0..=END_TURN.1).contains(&turn(*v).abs()))
+            .filter(|(q, v)| {
+                let reach = plan_dist(*q, at).min(THROW_LANDING.1 as f64 / SCALE);
+                !ground.blocked(add(at, mul(*v, END_CLEAR / SCALE)), add(at, mul(*v, reach)), band_lo, band_hi)
+            })
+            .collect();
+        saw_aim |= !aims.is_empty();
+        let found = aims.iter().filter(|(_, v)| lands(*v)).min_by(|a, b| turn(a.1).abs().total_cmp(&turn(b.1).abs())).map(|&(q, v)| (q, v));
+        // No route point lines up with a clear throw: sweep the turns instead, preferring one
+        // towards the nearest route point.
+        let found = found.or_else(|| {
+            let q = *near_route(at).min_by(|a, b| plan_dist(**a, at).total_cmp(&plan_dist(**b, at)))?;
+            let toward = unit([q[0] - at[0], 0.0, q[2] - at[2]]);
+            end_sweep(out_at)
+                .into_iter()
+                .filter(|v| lands(*v))
+                .min_by(|a, b| (dot(*b, toward) > 0.0).cmp(&(dot(*a, toward) > 0.0)).then_with(|| turn(*a).abs().total_cmp(&turn(*b).abs())))
+                .map(|v| (q, v))
+        });
+        if let Some((q, v)) = found {
+            return check(
+                Some(Wrench { label: format!("{label} wrench"), at, dir: v }),
+                &format!("{ahead_why}; {back_m:.0} m back, route {:.0} m off, turning {:.0} deg, {:.1} m over the floor", plan_dist(q, at) * SCALE, turn(v), headroom(v).min(99.0)),
+            );
+        }
+        back_m += 1.0;
     }
+    if !saw_aim {
+        check(None, &format!("{ahead_why}, but no route in reach off to the side"))
+    } else {
+        check(None, &format!("{ahead_why}, but no throw towards the route lands on track"))
+    }
+}
+
+/// The headings a dead end's wrench may throw along when no route point lines up: every 5
+/// degrees from the least of `END_TURN` to `END_SWEEP_TURN` either side of `out`.
+fn end_sweep(out: V3) -> Vec<V3> {
+    let base = out[0].atan2(out[2]);
+    (-(END_SWEEP_TURN as i32)..=END_SWEEP_TURN as i32)
+        .step_by(5)
+        .filter(|deg| deg.abs() as f64 >= END_TURN.0)
+        .map(|deg| {
+            let a = base + (deg as f64).to_radians();
+            [a.sin(), 0.0, a.cos()]
+        })
+        .collect()
+}
+
+/// How high a wrench's rail starting at `at` and climbing along `dir` runs over the floor at
+/// its lowest, in metres, past the grind rail's own wall, as the verdict reports it.
+fn wrench_headroom(ground: &Ground, at: V3, dir: V3) -> f64 {
+    let (climb, run) = (WRENCH_RAIL.1.to_radians(), WRENCH_RAIL.0 * WRENCH_RAIL.1.to_radians().cos());
+    (0..=6)
+        .map(|k| END_CLEAR + (run - END_CLEAR) * k as f64 / 6.0)
+        .filter_map(|x| ground.floor_below(add(at, mul(dir, x / SCALE)), at[1]).map(|f| (at[1] - f) * SCALE + x * climb.tan()))
+        .fold(f64::MAX, f64::min)
+}
+
+/// Whether a kart thrown from `at` along `v` lands on track from the first to the last of
+/// `THROW_LANDING`, with no wall on the way.
+fn throw_lands(ground: &Ground, off: &dyn Fn(V3) -> bool, at: V3, v: V3) -> bool {
+    let (band_lo, band_hi) = (at[1] - 0.5 / SCALE, at[1] + 2.0 / SCALE);
+    let mut prev = add(at, mul(v, END_CLEAR / SCALE));
+    (THROW_LANDING.0..=THROW_LANDING.1).all(|s| {
+        let p = add(at, mul(v, s as f64 / SCALE));
+        let clear = !ground.blocked(prev, p, band_lo, band_hi);
+        prev = p;
+        clear && ground.floor_below(p, at[1]).is_some_and(|y| !off([p[0], y, p[2]]))
+    })
 }
 
 /// Every rail end checked against `end_wrench`, both ends of each rail but the loops.
@@ -2864,15 +2920,24 @@ pub fn course_wrenches(model_path: &Path, k: &kmp::Kmp, rails: &[Rail]) -> Resul
     Ok(out)
 }
 
-/// A wrench's rail and actor in world space: its rail's two points, and where the actor stands
-/// and how it turns.
-pub fn wrench_pose(w: &Wrench, place: &Place) -> ([V3; 2], V3, [f32; 3]) {
+/// A wrench's rail and actor in world space: its rail's two points and their `Rotate`, where the
+/// actor stands, and how the actor turns. The rail climbs along the throw as the shipped ones
+/// do, but the actor stands upright on it: the shipped model lies along its local +Z from the
+/// hub to the jaw, so copying the rail's turn would lay it along the throw. The actor turns +Z
+/// to world up, jaw on top, with its flat face towards the throw.
+pub fn wrench_pose(w: &Wrench, place: &Place) -> ([V3; 2], [f32; 3], V3, [f32; 3]) {
     let a = place.world(w.at);
     let plan = unit(sub(place.world(add(w.at, w.dir)), a));
     let (climb, length) = (WRENCH_RAIL.1.to_radians(), WRENCH_RAIL.0);
     let dir = [plan[0] * climb.cos(), climb.sin(), plan[2] * climb.cos()];
     let actor = add(add(a, mul(dir, WRENCH_ACTOR.0)), mul(up_of(dir), -WRENCH_ACTOR.1));
-    ([a, add(a, mul(dir, length))], actor, rotate_of(dir))
+    ([a, add(a, mul(dir, length))], rotate_of(dir), actor, upright_of(plan))
+}
+
+/// Euler angles (`Rz * Ry * Rx`) that stand the wrench model's +Z straight up and turn its +Y
+/// face along `plan`, a heading in plan.
+fn upright_of(plan: V3) -> [f32; 3] {
+    [-std::f32::consts::FRAC_PI_2, (-plan[0]).atan2(-plan[2]) as f32, 0.0]
 }
 
 /// Each wrench's own `RailSlidePath`, numbered on from rail `first`.
@@ -2882,7 +2947,7 @@ pub fn wrench_rails(wrenches: &[Wrench], place: &Place, first: usize) -> Vec<Bym
         .enumerate()
         .map(|(j, w)| {
             let i = first + j;
-            let (ends, _, rot) = wrench_pose(w, place);
+            let (ends, rot, _, _) = wrench_pose(w, place);
             let points = ends
                 .iter()
                 .enumerate()
@@ -3944,7 +4009,7 @@ pub fn race_rails(brres_path: &Path, kmp_path: &Path, at: V3, yaw: f64, escalato
 pub fn build(romfs: &Path, brres_path: &Path, kmp_path: &Path, at: V3, yaw: f64, escalator: bool, wii: bool) -> Result<Built> {
     let (rails, graph, place) = race_rails(brres_path, kmp_path, at, yaw, escalator, wii)?;
     let k = kmp::parse(&std::fs::read(kmp_path)?)?;
-    let wrenches = course_wrenches(brres_path, &k, &rails)?.iter().map(|w| { let (_, at, rot) = wrench_pose(w, &place); (at, rot) }).collect();
+    let wrenches = course_wrenches(brres_path, &k, &rails)?.iter().map(|w| { let (_, _, at, rot) = wrench_pose(w, &place); (at, rot) }).collect();
     let pickups = if wii {
         let tris = triangles(&brres::load(&std::fs::read(brres_path)?)?);
         let mut pickups: Vec<(&'static str, V3)> = spirals(&tris, &k).iter().flat_map(Spiral::pickups).flat_map(|(kind, at)| at.into_iter().map(move |p| (kind.actor(), place.world(p)))).collect();
@@ -5172,6 +5237,72 @@ mod tests {
         }
     }
 
+    /// `v` turned by Euler angles `r` the way the race file reads them (`Rz * Ry * Rx`).
+    fn euler_turn(r: [f32; 3], v: V3) -> V3 {
+        let ((sx, cx), (sy, cy), (sz, cz)) = ((r[0] as f64).sin_cos(), (r[1] as f64).sin_cos(), (r[2] as f64).sin_cos());
+        let x = [v[0], cx * v[1] - sx * v[2], sx * v[1] + cx * v[2]];
+        let y = [cy * x[0] + sy * x[2], x[1], -sy * x[0] + cy * x[2]];
+        [cz * y[0] - sz * y[1], sz * y[0] + cz * y[1], y[2]]
+    }
+
+    /// The wrench rule for the whole course. Every dead end of every rail gets a wrench, unless
+    /// it hands off: to the road (track straight on, or the rail ends in the floor), to another
+    /// rail whose end lies within 2 m, or to Lakitu, where no heading at any spot `end_wrench`
+    /// tries lands a throw on track (checked heading by heading, all the way round). Every
+    /// wrench stands like a "Y", as Liam drew it: the model's hub-to-jaw axis (+Z) within 2
+    /// degrees of straight up with the jaw on top, its flat face (+Y) level and towards the throw.
+    #[test]
+    fn every_dead_rail_end_has_an_upright_wrench() {
+        let Some(c) = course() else { return };
+        let k = crate::kcl::parse(&std::fs::read(c.dir.join("course.kcl")).unwrap()).unwrap();
+        let ground = Ground::new(&k);
+        let rails = all(&c.model, &c.tris, &c.kmp, Some(&ground), true, true);
+        let route = route_points(&c.kmp);
+        let ground = ground.with_stage(&c.tris);
+        let off = off_track(&c.kmp, &k);
+        let checks = end_checks(&rails, &ground, &route, &off);
+        let wrenches = course_wrenches(&c.dir.join("course_model.brres"), &c.kmp, &rails).unwrap();
+        assert!(wrenches.len() <= crate::WRENCH_DRAWS, "{} wrenches, past the {} cap", wrenches.len(), crate::WRENCH_DRAWS);
+        let place = place(&c);
+        for w in &wrenches {
+            let (_, _, _, rot) = wrench_pose(w, &place);
+            let (jaw, face) = (euler_turn(rot, [0.0, 0.0, 1.0]), euler_turn(rot, [0.0, 1.0, 0.0]));
+            let tilt = jaw[1].clamp(-1.0, 1.0).acos().to_degrees();
+            let plan = unit(sub(place.world(add(w.at, w.dir)), place.world(w.at)));
+            assert!(tilt < 2.0, "{}: jaw {tilt:.1} deg off straight up", w.label);
+            assert!(face[1].abs() < 0.03 && dot(face, plan) > 0.999, "{}: face {face:?} not level towards the throw {plan:?}", w.label);
+        }
+        let ends: Vec<(&str, V3)> = rails.iter().filter(|r| !r.is_loop() && r.points.len() >= 2).flat_map(|r| [(r.label.as_str(), r.points[0]), (r.label.as_str(), r.points[r.points.len() - 1])]).collect();
+        let mut iter = checks.iter();
+        let mut lakitu = vec![];
+        for r in rails.iter().filter(|r| !r.is_loop() && r.points.len() >= 2) {
+            let lift = r.ride_lift() / SCALE;
+            let back: Vec<V3> = r.points.iter().rev().copied().collect();
+            for pts in [&back, &r.points] {
+                let e = iter.next().unwrap();
+                let end = pts[pts.len() - 1];
+                let handoff = ends.iter().any(|(l, p)| *l != r.label && dist(*p, end) * SCALE <= 2.0);
+                if e.wrench.is_some() || handoff || matches!(e.why.as_str(), "closed ring, no end" | "ends in the floor" | "track straight on") {
+                    continue;
+                }
+                let max_back = (length(pts) * SCALE * 0.5).min(END_BACK_MAX).max(END_BACK);
+                let mut back_m = END_BACK;
+                while back_m <= max_back + 1e-6 {
+                    let (p, d) = back_from_end(pts, back_m / SCALE);
+                    let at = add(p, mul(up_of(d), lift));
+                    for deg in (0..360).step_by(5) {
+                        let a = (deg as f64).to_radians();
+                        let v = [a.sin(), 0.0, a.cos()];
+                        assert!(!throw_lands(&ground, &off, at, v), "{}: a throw {back_m} m back, heading {deg} deg, lands on track but the end has no wrench: {}", e.label, e.why);
+                    }
+                    back_m += 1.0;
+                }
+                lakitu.push(e.label.clone());
+            }
+        }
+        println!("{} upright wrenches; dead ends left to Lakitu, with no throw onto track: {lakitu:?}", wrenches.len());
+    }
+
     #[test]
     fn wrench_rails_copy_the_shipped_ones() {
         let place = Place { origin: [10.0; 3], at: [60.0, 1500.0, -1026.0], yaw: 0.7 };
@@ -5183,7 +5314,7 @@ mod tests {
         assert!((dist(a, b) - WRENCH_RAIL.0).abs() < 1e-3);
         assert!(((b[1] - a[1]) / WRENCH_RAIL.0 - WRENCH_RAIL.1.to_radians().sin()).abs() < 1e-3);
         assert!(dist(a, place.world(w.at)) < 1e-3);
-        let (_, actor, rot) = wrench_pose(&w, &place);
+        let (_, rot, actor, _) = wrench_pose(&w, &place);
         assert_eq!(pts[0].vec3("Rotate", [0.0; 3]), rot);
         let d = unit(sub(b, a));
         let o = sub(actor, a);
