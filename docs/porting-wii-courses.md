@@ -122,7 +122,7 @@ An invisible wall stays only where it guards track. `offtrack::wall_behind` look
 `--escalator-rails` and `--wii-rails` add grind rails. Pass them to both the `collision` step, with `--kmp` and `--model`, and the actor step, with `--kmp` and `--wii-brres`.
 
 - `--escalator-rails` runs a rail along each escalator balustrade, along the road-facing top edge of each grassy ledge (`grass_m` over a `kabe3_m` wall), and through each line of yellow parking strips (`z_road_line_m`).
-- `--wii-rails` runs one along the bar top of each Wii railing (`fence_m`), the inner wall of both spiral ramps, the outdoor spiral's outer wall past its halfpipe, and the rim of the grass planter at the foot of the second spiral. It also makes each spiral's outer wall a halfpipe (see [Halfpipes](#halfpipes)).
+- `--wii-rails` runs one along the bar top of each Wii railing (`fence_m`), the inner wall of both spiral ramps, and the rim of the grass planter at the foot of the second spiral. Each spiral's outer wall is a halfpipe (see [Halfpipes](#halfpipes)).
 
 Each rail is a `RailSlidePath` graph rail in the race file's `Rails` array, as the shipped grind rails are. [`rails.rs`](../tools/prop-actor/src/rails.rs) writes each rail as one graph rail with gaps of 60 m or less, and gives curved ones Bezier handles. `collision` lays a tag 8 road top flush with each path, the metal road face the shipped pipes have, so karts don't bounce off. Graph rails draw nothing, so one more actor, `CmnObj_CMallRail000`, draws a red pipe 0.47 m in radius in Toad's Factory's `CmnTex_Stage_ToadFactory_PipeRail_00` texture along every rail but the railings and escalators, whose Wii bars and balustrades already show where they run. [Setting up grind rails](setting-up-rails.md) walks through the whole method.
 
@@ -130,9 +130,9 @@ Lakitu doesn't wait where a rail carries on from the route, so a kart that misse
 
 ### Halfpipes
 
-With `--wii-rails`, the outer wall of each spiral ramp is a halfpipe in place of a rail. `collision` gives tag 10 to every road and wall face on the wall, from the road beside it up to its top (`rails::Spiral::on_halfpipe`), skipping faces that face up more steeply than `HALFPIPE_FACING` (0.9). Tag 10 is HPWall (type `0x22`), with the material row and filter that DK Pass, Desert Hills, Dino Dino Jungle, DK Jungle, Koopa Troopa Beach and Dino Bones ship. A kart that rides up it jumps off the top with a trick. On Coconut Mall that's 204 faces on the mall spiral and 171 on the outdoor one.
+The outer wall of each spiral ramp is a halfpipe as the Wii builds it: the KCL marks the whole curve Road, from the ramp up to the wall's top, and `collision` keeps every face of it road, so karts drive up the wall. With `--wii-rails` and `--model`, nothing else lands on it (`rails::Spiral::on_halfpipe`). The drawn wall gets no collision of its own, so no second surface lies over the Wii's curve. A floor that reaches onto the wall joins the route far round the lap, at the spiral's top and foot, but it is the ramp, not a shortcut, so it stays road.
 
-The actor step hangs pickups over each halfpipe, every 25 m along its top in race order (`PICKUP_STEP`). The first is an item box (`CmnObj_ItemBox000_A_00`), the next a line of three coins 2 m apart (`CmnObj_Coin000_A_00`), and so on by turns. Each hangs 4 m over the top of the wall and 1 m in from it (`PICKUP_ARC`, `PICKUP_IN`), where a kart flies after the jump. The mall spiral gets ten stops and the outdoor one seven. `halfpipe_pickups_alternate_along_the_jump_arc` checks them, and `every_course_rail_has_flush_road_collision_and_clear_headroom` checks the tag 10 faces.
+The actor step hangs pickups along each halfpipe, every 25 m along its top in race order (`PICKUP_STEP`). The first is an item box (`CmnObj_ItemBox000_A_00`), the next a line of three coins 2 m apart (`CmnObj_Coin000_A_00`), and so on by turns. Each hangs level with the top of the wall and 1 m in from it (`PICKUP_IN`), where a kart riding up the wall reaches the top. The mall spiral gets ten stops and the outdoor one seven. `halfpipe_pickups_alternate_along_the_lip` checks them.
 
 ## Map art, popup photo and name
 

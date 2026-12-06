@@ -473,7 +473,7 @@ pub fn model(args: &[String]) -> Result<()> {
     let fountains: Vec<[f64; 3]> = parsed_kmp.iter().flat_map(|k| k.rows("GOBJ")).filter(|r| r["id"][0] == 11.0).map(|r| kmp::vec3(r, "pos")).collect();
     // The rails along the spiral ramps (`spiral_wall_rails`), in Wii units, so `model` drops
     // flower cutouts sitting on them.
-    let spiral_rails: Vec<Vec<[f64; 3]>> = parsed_kmp.as_ref().map(|k| spiral_wall_rails(&course, k, &Path::new(src).with_file_name("course.kcl"))).unwrap_or_default();
+    let spiral_rails: Vec<Vec<[f64; 3]>> = parsed_kmp.as_ref().map(|k| spiral_wall_rails(&course, k)).unwrap_or_default();
     // The railings' top bars, in Wii units, so `model` drops the planter flowers that grow through
     // them.
     let railings: Vec<Vec<[f64; 3]>> = rails::handrails(&rails::triangles(&course)).into_iter().map(|r| r.points).collect();
@@ -1413,6 +1413,14 @@ fn build_collision(args: &[String]) -> Result<Walls> {
         Some(p) => Some(brres::load(&fs::read(p)?).map_err(|e| format!("{p}: {e}"))?),
         None => None,
     };
+    // The curved outer wall of each spiral ramp is the Wii's road from the ramp's top to its foot,
+    // and karts ride up it as it is. A floor that reaches onto it joins the route far round the
+    // lap, but it's the ramp, not a shortcut, and the drawn wall gets no collision of its own.
+    let halfpipes = match (&model, parsed_kmp.as_ref().filter(|_| wii_rails)) {
+        (Some(m), Some(k)) => rails::spirals(&rails::triangles(m), k),
+        _ => vec![],
+    };
+    let on_halfpipe = |v: &[[f64; 3]; 3]| halfpipes.iter().any(|h| v.iter().all(|&p| h.on_halfpipe(p)));
     // The beams over the spiral walls go, as they do from the course model (`cut_spiral_beams`).
     let beam_cut: std::collections::HashSet<usize> = match (&model, &parsed_kmp) {
         (Some(m), Some(k)) => {
@@ -1451,7 +1459,7 @@ fn build_collision(args: &[String]) -> Result<Walls> {
         (Some(b), Some(r)) => {
             let reach = reach::Reach::new(&kcl_tris, r, |i| !cut.contains(&i) && solid_floor(&kcl_tris[i]), |p, q| b.walled(p, q).is_some());
             let mut strays = reach.strays(r);
-            strays.retain(|i, _| !dividers.contains(i));
+            strays.retain(|i, _| !dividers.contains(i) && !kcl_tris[*i].v.iter().any(|&p| halfpipes.iter().any(|h| h.on_halfpipe(p))));
             let lost = clearance.as_ref().map_or_else(Default::default, |c| lost_floors(&kcl_tris, rescue.iter().chain(&to_cut).copied(), c, &reach, r, |p| b.is_off_past_rails(p)));
             // Where a floor behind a chevron drives back to the route with the chevron walls still
             // standing: a plaza open round the chevron row joins nearby, while a walled corridor
@@ -1622,13 +1630,7 @@ fn build_collision(args: &[String]) -> Result<Walls> {
             }
             kept_walls.push(t.v);
         }
-        // The Wii marks some upright faces as road, as it does the tall wall behind a spiral's
-        // halfpipe. As road, a kart hopping off a rail lands on one and drives over its top.
-        let surface = match surface_of(t, &fountains) {
-            Some(kcl::Surface::Road | kcl::Surface::OffRoad | kcl::Surface::Boost) if facing_up(&t.v).abs() < STEEP_FLOOR => Some(kcl::Surface::Wall),
-            s => s,
-        };
-        let tag = match surface {
+        let tag = match surface_of(t, &fountains) {
             Some(kcl::Surface::Road) => {
                 n_road += 1;
                 0
@@ -1774,7 +1776,8 @@ fn build_collision(args: &[String]) -> Result<Walls> {
         course
     });
     let route: Vec<[f64; 3]> = track.as_ref().map(|t| t.route().iter().map(|p| rail_pose.world(*p)).collect()).unwrap_or_default();
-    let skip = stage_skip(&barriers, &route, &rail_pose);
+    let stage = stage_skip(&barriers, &route, &rail_pose);
+    let skip = |v: &[[f64; 3]; 3]| stage(v) || on_halfpipe(v);
     if let Some(course) = &course {
         let (mut skin, by_material) = stage_skin(course, &paths, &rail_pose, &tris, SkinReach::Course, &skip, |_| false, track.as_ref());
         n_skin = by_material.values().sum();
@@ -1909,10 +1912,6 @@ fn build_collision(args: &[String]) -> Result<Walls> {
         };
         println!("collision: added floors that are pickup ground={}", all.iter().filter(|t| t.tag == 6 && !base_keys.contains(&corners(t))).count());
         tris = all;
-    }
-    if let (Some(m), Some(k), true) = (&model_path, &parsed_kmp, wii_rails) {
-        let halfpipes = rails::spirals(&rails::triangles(&brres::load(&fs::read(m)?)?), k);
-        println!("collision: halfpipe wall faces={}", tag_halfpipes(&mut tris, &halfpipes, &rail_pose));
     }
     let donor_raw = read_file(&donor_path)?;
     let raw = phive_writer::build_bphsh(&donor_raw, &tris)?;
@@ -3990,7 +3989,7 @@ mod tests {
         let escapes = rail_escapes(&built, &all, &pose);
         assert!(escapes.is_empty(), "{} jumps leave the course, first off {:.1?}", escapes.len(), escapes.first().map(|e| e.0));
 
-        let spirals: Vec<rails::Rail> = all.iter().filter(|r| matches!(r.kind, rails::Kind::SpiralInner | rails::Kind::SpiralOuter)).cloned().collect();
+        let spirals: Vec<rails::Rail> = all.iter().filter(|r| r.kind == rails::Kind::SpiralInner).cloned().collect();
         let near_spiral = |p: [f64; 3]| rail_segments(&spirals, &pose).iter().any(|&(a, b)| rails::seg_dist(p, a, b) < 3.0);
         assert!(walls.fences.iter().all(|&p| !near_spiral(p)), "fences along a spiral at {:.1?}", walls.fences.iter().filter(|&&p| near_spiral(p)).collect::<Vec<_>>());
 
@@ -4258,8 +4257,8 @@ mod tests {
         let pose = rails::Place { origin, at: [0.0; 3], yaw: 0.0 };
         let all = rails::course_rails(&dir.join("course_model.brres"), &k, true, true).unwrap();
 
-        let n_spirals = all.iter().filter(|r| matches!(r.kind, rails::Kind::SpiralInner | rails::Kind::SpiralOuter)).count();
-        assert_eq!(n_spirals, 3, "an inner rail on each spiral ramp and the outdoor one's edge rail");
+        let n_spirals = all.iter().filter(|r| r.kind == rails::Kind::SpiralInner).count();
+        assert_eq!(n_spirals, 2, "an inner rail on each spiral ramp");
         assert!(all.iter().any(|r| r.kind == rails::Kind::Escalator), "escalator rails present");
         assert!(all.iter().any(|r| r.kind == rails::Kind::Strip), "parking-lot strip rails present");
 
@@ -4317,19 +4316,6 @@ mod tests {
         }
         assert!(n_top_tris > 0, "built bphsh has rail top collision triangles");
 
-        // Each spiral's outer wall is a halfpipe: HPWall on faces standing on it, and nowhere else.
-        let model = brres::load(&fs::read(dir.join("course_model.brres")).unwrap()).unwrap();
-        let halfpipes = rails::spirals(&rails::triangles(&model), &k);
-        let mut on_each = vec![0usize; halfpipes.len()];
-        for &(v, _) in built.iter().filter(|(_, tag)| *tag == phive_writer::HPWALL_TAG) {
-            let mid = pose.wii([0, 1, 2].map(|a| (v[0][a] + v[1][a] + v[2][a]) / 3.0));
-            let h = halfpipes.iter().position(|h| h.on_halfpipe(mid)).unwrap_or_else(|| panic!("a halfpipe face at {:.1?} stands on no halfpipe", v[0]));
-            on_each[h] += 1;
-            assert!(facing_up(&v) < HALFPIPE_FACING, "a halfpipe face at {:.1?} faces up", v[0]);
-        }
-        println!("halfpipe faces on each spiral: {on_each:?}");
-        assert!(on_each.iter().all(|&n| n > 0), "a spiral has no halfpipe faces: {on_each:?}");
-
         let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
         let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -4362,7 +4348,7 @@ mod tests {
             for g in &graphs {
                 let pts = g.array("Points");
                 // A point at least every 8 m along a spiral rail, and 10 along a long one.
-                if matches!(r.kind, rails::Kind::SpiralInner | rails::Kind::SpiralOuter) {
+                if r.kind == rails::Kind::SpiralInner {
                     let least = 10.min((rails::length(&r.points) * SCALE[0] / 8.0) as usize);
                     assert!(pts.len() >= least, "{}: spiral rail too coarse ({} pts)", r.label, pts.len());
                 }
@@ -5595,31 +5581,9 @@ const FLOWER_CUTOUT_V_WRAP: f64 = 5.0 / 1024.0;
 /// Distance in metres from a spiral wall rail within which `model` drops a flower cutout face.
 const SPIRAL_FLOWER_CLEARANCE: f64 = 3.0;
 
-/// The rails along each spiral ramp, in Wii units, matching `rails::all` with the Wii collision
-/// in `kcl` (`rails::spiral_rails`), where the course has one.
-fn spiral_wall_rails(course: &brres::Brres, k: &kmp::Kmp, kcl: &Path) -> Vec<Vec<[f64; 3]>> {
-    let ground = fs::read(kcl).ok().and_then(|raw| kcl::parse(&raw).ok()).map(|t| rails::Ground::new(&t));
-    let tris = rails::triangles(course);
-    rails::spirals(&tris, k).iter().enumerate().flat_map(|(i, s)| rails::spiral_rails(i, s, &tris, ground.as_ref())).map(|r| r.points).collect()
-}
-
-/// The steepest a face on a spiral's halfpipe may face up and still be its wall (`tag_halfpipes`):
-/// flatter faces are the road at its foot.
-const HALFPIPE_FACING: f64 = 0.9;
-
-/// Retags as `phive_writer::HPWALL_TAG` every road or wall face of `tris` (placed by `pose`)
-/// standing on one of the `halfpipes`' outer walls (`rails::Spiral::on_halfpipe`), so a kart that
-/// rides up it jumps off its lip. Returns how many.
-fn tag_halfpipes(tris: &mut [CollisionTri], halfpipes: &[rails::Spiral], pose: &rails::Place) -> usize {
-    let mut n = 0;
-    for t in tris.iter_mut().filter(|t| matches!(t.tag, 0 | 2 | 5) && facing_up(&t.v) < HALFPIPE_FACING) {
-        let wii = t.v.map(|p| pose.wii(p));
-        if halfpipes.iter().any(|h| wii.iter().all(|&p| h.on_halfpipe(p))) {
-            t.tag = phive_writer::HPWALL_TAG;
-            n += 1;
-        }
-    }
-    n
+/// The rails along each spiral ramp, in Wii units, matching `rails::all` (`rails::spiral_rails`).
+fn spiral_wall_rails(course: &brres::Brres, k: &kmp::Kmp) -> Vec<Vec<[f64; 3]>> {
+    rails::spirals(&rails::triangles(course), k).iter().enumerate().flat_map(|(i, s)| rails::spiral_rails(i, s)).map(|r| r.points).collect()
 }
 
 /// Whether `uv` (three corners in `sh_shop2` UV units) lies inside the right-edge flower and leaf
