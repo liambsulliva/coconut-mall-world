@@ -4542,8 +4542,8 @@ mod tests {
 
     /// The most faces the course's written collision may have. Havok loads it into a fixed heap:
     /// one of 607,343 faces (56 MB) ran that out and hung the game on the loading screen, while
-    /// 229,460 faces (18 MB) load.
-    const COLLISION_FACES: usize = 229_460;
+    /// 235,500 faces (ExpFix71) load.
+    const COLLISION_FACES: usize = 235_500;
 
     #[test]
     fn the_course_collision_fits_the_physics_heap() {
