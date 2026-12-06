@@ -373,8 +373,9 @@ impl Donor {
                 b.fix_str(tex_arr + 8 * k, t);
             }
         }
-        // Every copy has its own parameter block (FMAT +0x58, size at +0xA8).
-        if let Some(over) = self.params.get(donor) {
+        // Every copy has its own parameter block (FMAT +0x58, size at +0xA8). Overrides for this
+        // material by name win over those for the donor material.
+        if let Some(over) = self.params.get(&part.material).or_else(|| self.params.get(donor)) {
             let (block, size) = (u64_at(&b.buf, fmat_off + 0x58) as usize, u64_at(&b.buf, fmat_off + 0xA8) as usize);
             for &(off, v) in over {
                 if off + 4 > size {
@@ -399,6 +400,9 @@ pub struct Part {
     pub positions: Vec<[f64; 3]>,
     pub normals: Vec<[f64; 3]>,
     pub uvs: Vec<[f64; 2]>,
+    /// Second UV set (`_u1`), which the donors' occlusion map (`_occ0`) reads; empty puts every
+    /// vertex at the middle of the map.
+    pub uv1: Vec<[f64; 2]>,
     pub indices: Vec<u32>,
 }
 
@@ -482,8 +486,6 @@ pub fn build(file_name: &str, model_name: &str, parts: &[Part], donor: &Donor) -
     }
     gpu.resize(align_up(gpu.len(), 8), 0);
     let idx_total = gpu.len();
-    let half_05 = half(0.5);
-
     for (idx, part) in parts.iter().enumerate() {
         let nverts = part.positions.len();
         let ninds = part.indices.len();
@@ -496,12 +498,13 @@ pub fn build(file_name: &str, model_name: &str, parts: &[Part], donor: &Donor) -
             let [nx, ny, nz] = part.normals[v];
             let [tx, ty, tz] = tans[v];
             let [u, vv] = part.uvs[v];
+            let [u1, v1] = part.uv1.get(v).copied().unwrap_or([0.5, 0.5]);
             for f in [px, py, pz] {
                 gpu.extend((f as f32).to_le_bytes());
             }
             gpu.extend(snorm_10_10_10_2(nx, ny, nz, 0.0).to_le_bytes());
             gpu.extend(snorm_10_10_10_2(tx, ty, tz, 1.0).to_le_bytes());
-            for h in [half(u), half(vv), half_05, half_05] {
+            for h in [half(u), half(vv), half(u1), half(v1)] {
                 gpu.extend(h.to_le_bytes());
             }
         }

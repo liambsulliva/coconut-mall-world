@@ -23,7 +23,7 @@ const AABB8_MAX: i32 = 251;
 #[derive(Clone, Copy, Debug)]
 pub struct CollisionTri {
     pub v: [[f64; 3]; 3],
-    /// Material index in Phive `sec[1]` / `sec[2]`: 0 = road, 1 = off-road, 2 = unridable wall, 3 = boost, 4 = pole, 5 = ridable wall.
+    /// Material index in Phive `sec[1]` / `sec[2]`: 0 = road, 1 = off-road, 2 = unridable wall, 3 = boost, 4 = pole, 5 = ridable wall, 6 = rescue.
     pub tag: u16,
 }
 
@@ -425,13 +425,25 @@ pub fn build_bphsh(donor_bphsh: &[u8], tris: &[CollisionTri]) -> Result<Vec<u8>>
     }
     // Tag 4 is type 0x1e, the pole material that shipped light poles, goal poles and pillars use,
     // which bounces a kart off with a trick. Tag 5 is type 0x0a, the shipped wall a kart can ride
-    // along after a jump; the donor's type 0x1c wall (tag 2) can't be ridden, so invisible walls
-    // keep it.
+    // along after a jump; tag 2 can't be ridden, so invisible walls keep it.
+    let row = |s: &str| (0..16).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect::<Vec<u8>>();
+    // The donor's tag 2 is material 0x1c, which Phive/Config/PhiveConfig.byml names Fall, not a
+    // wall. Shipped courses make an unridable wall from Wall (0x0a) with user shape tag 7,
+    // WallRideOff, as Stage_Cinema_A does.
+    if phive.sections[1].len() >= 48 && phive.sections[1][32] == 0x1c {
+        phive.sections[1][32..48].copy_from_slice(&row("0a000000050000008000000000000000"));
+    }
     if phive.sections[1].len() == 64 && phive.sections[2].len() == 64 {
-        let row = |s: &str| (0..16).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect::<Vec<u8>>();
         phive.sections[1].extend(row("1e000000050000000000000000000000"));
         phive.sections[2].extend(row("fefff71f00000000ffffffffffffffff"));
         phive.sections[1].extend(row("0a000000050000000000000000000000"));
+        phive.sections[2].extend(row("ffffffffffffffffffffffffffffffff"));
+    }
+    // Tag 6 is type 0x0f, Rescue on grass (sub-material 0x08): Lakitu picks up a kart that touches
+    // it. Shipped courses put it on out-of-bounds floors, such as the clouds under Rainbow Road and
+    // the middle of the quicksand pits.
+    if phive.sections[1].len() == 96 && phive.sections[2].len() == 96 {
+        phive.sections[1].extend(row("0f000000080000000000000000000000"));
         phive.sections[2].extend(row("ffffffffffffffffffffffffffffffff"));
     }
     let mut tag = Tagfile::parse(&phive.sections[0])?;

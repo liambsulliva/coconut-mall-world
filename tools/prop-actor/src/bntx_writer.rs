@@ -8,12 +8,14 @@ use crate::resdic;
 pub const FMT_R8G8B8A8_SRGB: u32 = 0x0B06;
 
 /// Pixel storage: uncompressed, or 8-byte 4x4 blocks (BC1 colour, BC4 single channel), which
-/// cut memory eightfold for large upscaled textures.
+/// cut memory eightfold for large upscaled textures, or 16-byte ASTC 4x4 blocks, the only format
+/// the shipped layout textures use.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Format {
     Rgba8,
     Bc1,
     Bc4,
+    Astc4x4,
 }
 
 impl Format {
@@ -22,6 +24,7 @@ impl Format {
             Format::Rgba8 => 0x0B,
             Format::Bc1 => 0x1A,
             Format::Bc4 => 0x1D,
+            Format::Astc4x4 => 0x2D,
         };
         kind << 8 | if srgb && self != Format::Bc4 { 0x06 } else { 0x01 }
     }
@@ -31,6 +34,7 @@ impl Format {
         match self {
             Format::Rgba8 => (rgba.to_vec(), w * 4, h),
             Format::Bc1 | Format::Bc4 => (crate::bc::compress(rgba, w, h, self == Format::Bc4), w.div_ceil(4) * 8, h.div_ceil(4)),
+            Format::Astc4x4 => (crate::astc::compress(rgba, w, h), w.div_ceil(4) * 16, h.div_ceil(4)),
         }
     }
 }
@@ -110,19 +114,24 @@ pub fn build(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, h
 /// The full BNTX file for one texture with explicit `BRTI+0x58` channel swizzle
 /// (`0=zero, 1=one, 2=R, 3=G, 4=B, 5=A`).
 pub fn build_with_channels(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, channels: [u8; 4]) -> Vec<u8> {
-    build_ex(name, width, height, rgba, srgb, channels, true, 9, Format::Rgba8)
+    build_ex(name, width, height, rgba, srgb, channels, true, 9, Format::Rgba8, false)
 }
 
 /// A mipmapped BNTX stored as `format`.
 pub fn build_format(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, channels: [u8; 4], format: Format) -> Vec<u8> {
-    build_ex(name, width, height, rgba, srgb, channels, true, 9, format)
+    build_ex(name, width, height, rgba, srgb, channels, true, 9, format, false)
 }
 
-/// Single-mip UI/layout BNTX (4 KiB alignment, `mips = 1`), matching shipped `Layout/MiniMap_*.bntx.zs`.
+/// Single-mip layout BNTX laid out like every shipped `Layout/*.bntx.zs`: ASTC 4x4, 4 KiB
+/// alignment and the in-file memory pool block the layout loader sets the texture up in.
 pub fn build_ui_single_mip(name: &str, width: usize, height: usize, rgba: &[u8], srgb: bool, channels: [u8; 4]) -> Vec<u8> {
-    build_ex(name, width, height, rgba, srgb, channels, false, 12, Format::Rgba8)
+    build_ex(name, width, height, rgba, srgb, channels, false, 12, Format::Astc4x4, true)
 }
 
+/// Size of the runtime memory pool block shipped layout textures reserve after the `Ounc` header.
+const MEMORY_POOL_SIZE: usize = 0x140;
+
+#[allow(clippy::too_many_arguments)]
 fn build_ex(
     name: &str,
     width: usize,
@@ -133,6 +142,7 @@ fn build_ex(
     mipmapped: bool,
     align_shift: u8,
     format: Format,
+    memory_pool: bool,
 ) -> Vec<u8> {
     assert_eq!(rgba.len(), width * height * 4, "{name}: RGBA size");
     let fmt = format.code(srgb);
@@ -163,11 +173,12 @@ fn build_ex(
     }
     let image_size = cur;
 
-    // Section 0: header (0x20), Ounc container (0x38), info pointer array (0x08), _STR, _DIC,
-    // BRTI (0xA0) with its two 0x100 runtime slots, mip offsets. BRTD then starts so that its
-    // data is `data_align`-aligned.
-    let info_arr_off = 0x58;
-    let str_off = 0x60;
+    // Section 0: header (0x20), Ounc container (0x38), memory pool block (layout textures only),
+    // info pointer array (0x08), _STR, _DIC, BRTI (0xA0) with its two 0x100 runtime slots, mip
+    // offsets. BRTD then starts so that its data is `data_align`-aligned.
+    let pool_off = 0x58;
+    let info_arr_off = pool_off + if memory_pool { MEMORY_POOL_SIZE } else { 0 };
+    let str_off = info_arr_off + 8;
     let empty_str_off = str_off + 0x14;
     let mut str_payload = vec![0u8; 4];
     let name_str_off = str_off + 0x14 + str_payload.len();
@@ -195,6 +206,9 @@ fn build_ex(
 
     let mut sec0_ptrs: Vec<usize> = (0..nodes.len()).map(|i| dict_off + 8 + i * 16 + 8).collect();
     sec0_ptrs.extend([0x28, 0x38, info_arr_off]);
+    if memory_pool {
+        sec0_ptrs.push(0x40);
+    }
     sec0_ptrs.extend([0x60, 0x68, 0x70, 0x80, 0x88].map(|o| brti_off + o));
     let mut sec1_ptrs = vec![0x30];
     sec1_ptrs.extend((0..mips.len()).map(|m| mips_arr_off + 8 * m));
@@ -217,6 +231,9 @@ fn build_ex(
     put_u64(&mut buf, 0x28, info_arr_off as u64);
     put_u64(&mut buf, 0x30, brtd_off as u64);
     put_u64(&mut buf, 0x38, dict_off as u64);
+    if memory_pool {
+        put_u64(&mut buf, 0x40, pool_off as u64);
+    }
     put_u64(&mut buf, info_arr_off, brti_off as u64);
 
     put(&mut buf, str_off, b"_STR");
@@ -243,7 +260,9 @@ fn build_ex(
     buf[b + 0x10] = 0x09; // flags, as shipped Ounc BNTX have
     buf[b + 0x11] = 2; // 2D
     put_u16(&mut buf, b + 0x16, mips.len() as u16);
-    let words = [1, fmt, 0x21, width as u32, height as u32, 1, 1, bh_log2, 0x0001_0007];
+    // Shipped textures all carry 0x000100c9 in the last word; model textures load with 0x00010007.
+    let layout_word = if memory_pool { 0x0001_00C9 } else { 0x0001_0007 };
+    let words = [1, fmt, 0x21, width as u32, height as u32, 1, 1, bh_log2, layout_word];
     for (i, v) in words.into_iter().enumerate() {
         put_u32(&mut buf, b + 0x18 + 4 * i, v);
     }
@@ -343,5 +362,42 @@ mod tests {
         let raw = build_with_channels("M", 4, 4, &[128; 4 * 4 * 4], false, [2, 2, 2, 2]);
         let brti = u64_at(&raw, u64_at(&raw, 0x28) as usize) as usize;
         assert_eq!(&raw[brti + 0x58..brti + 0x5C], &[2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn layout_texture_matches_shipped_layout() {
+        // A minimap-like image: clear background, a grey road with a soft dark edge, odd size.
+        let (w, h) = (75, 42);
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let d = ((i % w) as i32 - 37).abs();
+                match d {
+                    0..=10 => [226, 226, 226, 255],
+                    11..=18 => [0, 0, 0, (110 - (d - 11) * 14) as u8],
+                    _ => [0; 4],
+                }
+            })
+            .collect();
+        let raw = build_ui_single_mip("MiniMap_T", w, h, &rgba, true, [2, 3, 4, 5]);
+        assert_eq!(raw[0x0E], 12);
+        assert_eq!(u64_at(&raw, 0x40), 0x58);
+        assert_eq!(u64_at(&raw, 0x28), 0x58 + 0x140);
+        assert_eq!(u16_at(&raw, 0x16), 0x1A0);
+        let brti = u64_at(&raw, u64_at(&raw, 0x28) as usize) as usize;
+        assert_eq!(u32_at(&raw, brti + 0x38), 0x0001_00C9);
+        let rlt = u32_at(&raw, 0x18) as usize;
+        let runs: Vec<(u32, u32)> =
+            (0..u32_at(&raw, rlt + 0x10 + 0x14) as usize).map(|e| (u32_at(&raw, rlt + 0x40 + 8 * e), raw[rlt + 0x40 + 8 * e + 6] as u32)).collect();
+        assert!(runs.iter().any(|&(at, n)| at <= 0x40 && 0x40 < at + 8 * n), "pool pointer not relocated: {runs:x?}");
+        let tex = mkwtrack::bntx::parse(&raw).expect("parse");
+        assert_eq!((tex[0].format, tex[0].mip_count, tex[0].width, tex[0].height), (0x2D06, 1, w as u32, h as u32));
+        let img = mkwtrack::bntx::decode(&raw, &tex[0], 4096).expect("decode");
+        let diffs: Vec<i32> = img.rgba.iter().zip(&rgba).map(|(&a, &b)| (a as i32 - b as i32).abs()).collect();
+        let rms = (diffs.iter().map(|&d| (d * d) as f64).sum::<f64>() / diffs.len() as f64).sqrt();
+        let worst = *diffs.iter().max().unwrap();
+        assert!(rms < 4.0 && worst <= 32, "rms {rms:.2}, worst channel error {worst}");
+        // Clear and fully grey areas come back exact (void-extent blocks).
+        assert_eq!(&img.rgba[..4], &[0, 0, 0, 0]);
+        assert_eq!(&img.rgba[(10 * w + 37) * 4..][..4], &[226, 226, 226, 255]);
     }
 }

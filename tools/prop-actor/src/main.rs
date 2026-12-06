@@ -5,6 +5,7 @@
 //! The `unpack`, `textures`, `model`, `kmp`, `scale` and `inspect` subcommands convert and
 //! inspect a Mario Kart Wii course's files for it.
 
+mod astc;
 mod bars;
 mod bc;
 mod bfres_writer;
@@ -21,6 +22,7 @@ mod minimap;
 mod phive_writer;
 mod resdic;
 mod sarc;
+mod sign;
 mod upscale;
 mod wbfs;
 mod wii_szs;
@@ -47,12 +49,13 @@ const TEMPLATE_PART: &str = "CTrkPart000";
 /// The narrowest gate on a lap side rail, in metres.
 const LAP_SIDE_RAIL_MIN_WIDTH: f32 = 60.0;
 
-/// How far the escalator treads' UV0 moves each frame, in treads (one tread is one texture
-/// repeat along V).
-const TREAD_SCROLL_PER_FRAME: f32 = 0.02;
+/// How far the scrolling materials' UV0 moves each frame along V, in texture repeats: one tread
+/// on the escalators, and the Wii textures that scroll at about that speed.
+const TREAD_SCROLL_PER_FRAME: f32 = convert::UV_SCROLL_PER_FRAME as f32;
 
-/// Scroll UV0 of the materials whose `drive_texcoord0_srt` is 7 (the escalator treads, copied
-/// from a shipped scrolling material) with a ShapeUVAnim extension. Other materials keep still UVs.
+/// Scroll UV0 of the materials whose `drive_texcoord0_srt` is 7 (the escalator treads and the
+/// Wii's scrolling textures, copied from shipped scrolling materials) with a ShapeUVAnim
+/// extension. Other materials keep still UVs.
 fn add_tread_scroll(root: &mut Byml) {
     let map = |pairs: Vec<(&str, Byml)>| Byml::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
     let ext = map(vec![
@@ -70,6 +73,18 @@ fn add_tread_scroll(root: &mut Byml) {
         None => game.insert("ModelInfoExtension", Byml::Array(vec![ext])),
     }
 }
+/// Make the model cast and take the live sun shadow, as the shipped trees and palms do: those are
+/// `ImmovableDynamic` with no bake. The template part is `RemovableStatic`, which the game shades
+/// from a bake, and names the bake of another object (`ProvisionalPartsCentral000`), so the course
+/// and its props drew almost no shadow.
+fn cast_live_shadows(root: &mut Byml) {
+    root.insert("ModelExistenceDefinition", Byml::Str("ImmovableDynamic".into()));
+    if let Byml::Map(m) = root {
+        m.remove("BakeLightInfo");
+        m.remove("SingleActorBakeInfo");
+    }
+}
+
 const PACKS: [&str; 6] = [
     "actor_general_format",
     "actorinfo_general_format",
@@ -95,7 +110,6 @@ struct Args {
     bphsh: Option<PathBuf>,
     kmp_path: Option<PathBuf>,
     wii_brres: Option<PathBuf>,
-    map_brres: Option<PathBuf>,
     bgm_normal: Option<PathBuf>,
     bgm_fast: Option<PathBuf>,
     vanilla_model: Option<String>,
@@ -122,7 +136,6 @@ fn parse_args() -> Result<Args> {
         bphsh: None,
         kmp_path: None,
         wii_brres: None,
-        map_brres: None,
         bgm_normal: None,
         bgm_fast: None,
         vanilla_model: None,
@@ -161,7 +174,6 @@ fn parse_args() -> Result<Args> {
             }
             "--kmp" => a.kmp_path = Some(v.into()),
             "--wii-brres" => a.wii_brres = Some(v.into()),
-            "--map-brres" => a.map_brres = Some(v.into()),
             "--bgm-normal" => a.bgm_normal = Some(v.into()),
             "--bgm-fast" => a.bgm_fast = Some(v.into()),
             "--vanilla-model" => a.vanilla_model = Some(v),
@@ -337,6 +349,18 @@ fn main() -> Result<()> {
         fs::copy(&src, mod_root.join(&rel))?;
         sizes.insert(rel.clone(), (read_file(&mod_root.join(&rel))?.len(), None));
     }
+    // The escalator signs' model, which `model` writes beside the course's when there are any.
+    let sign_model = match a.model.with_file_name(sign::model_file()) {
+        src if src.is_file() => {
+            let rel = format!("Model/{}", sign::model_file());
+            let bytes = read_file(&src)?.len();
+            fs::copy(&src, mod_root.join(&rel))?;
+            sizes.insert(rel.clone(), (bytes, None));
+            println!("sign model {rel}: {bytes} bytes");
+            Some(bytes)
+        }
+        _ => None,
+    };
     let (min, max) = (Vec3::from(bounds.min), Vec3::from(bounds.max));
     let center = (min + max) / 2.0;
     let radius = (max - min).length() / 2.0;
@@ -415,7 +439,10 @@ fn main() -> Result<()> {
                         set_number(heap, "Default", (bytes / 256.0).ceil() * 256.0)?;
                     }
                 }
-                "modelinfo_general_format" => add_tread_scroll(&mut root),
+                "modelinfo_general_format" => {
+                    cast_live_shadows(&mut root);
+                    add_tread_scroll(&mut root);
+                }
                 "fmdbsummary_general_format" => {
                     set_vec(&mut root, "BoundingMin", bounds.min)?;
                     set_vec(&mut root, "BoundingMax", bounds.max)?;
@@ -435,6 +462,22 @@ fn main() -> Result<()> {
         }
         if added == 0 {
             return Err(format!("template {pack} has no {TEMPLATE_PART} entry").into());
+        }
+        // The escalator sign: a copy of each of the shipped road-works sign's entries.
+        if let Some(model_bytes) = sign_model {
+            let copies: Vec<(String, Vec<u8>)> =
+                files.iter().filter_map(|(name, data)| sign::actor_entry(name, data, model_bytes).transpose()).collect::<Result<_>>()?;
+            if copies.is_empty() {
+                return Err(format!("1.8.0 {pack} has no {} entry", sign::actor(sign::SHIPPED)).into());
+            }
+            for (name, data) in copies {
+                let mut refs = vec![];
+                let (root, _) = byml::from_bytes(&data)?;
+                strings(&root, &mut refs);
+                added_refs.extend(refs.iter().filter(|s| s.starts_with("Work/Gyml") || s.starts_with("Work/Phive")).map(|s| s.to_string()));
+                println!("{pack}: {name}");
+                files.insert(name, data);
+            }
         }
         known.extend(files.keys().cloned());
         // Paths a shipped actor also names resolve outside the packs (BancGParam does).
@@ -488,16 +531,22 @@ fn main() -> Result<()> {
         .clone();
     rename(&mut row, TEMPLATE_PART, &a.part);
     let rows = table.as_array_mut().ok_or("RSDB Actor is not an array")?;
-    let id = row_id(&row);
-    rows.retain(|r| row_id(r) != id);
-    let sorted = rows.windows(2).all(|w| row_id(&w[0]) <= row_id(&w[1]));
-    if sorted {
-        let at = rows.partition_point(|r| row_id(r) < id);
-        rows.insert(at, row);
-    } else {
-        rows.push(row);
+    let mut new_rows = vec![row];
+    if sign_model.is_some() {
+        new_rows.push(sign::rsdb_row(rows).ok_or("1.8.0 RSDB Actor has no row for the road-works sign")?);
     }
-    println!("RSDB Actor: {id} ({} rows, {})", rows.len(), if sorted { "sorted by __RowId" } else { "appended" });
+    let sorted = rows.windows(2).all(|w| row_id(&w[0]) <= row_id(&w[1]));
+    for row in new_rows {
+        let id = row_id(&row);
+        rows.retain(|r| row_id(r) != id);
+        if sorted {
+            let at = rows.partition_point(|r| row_id(r) < id);
+            rows.insert(at, row);
+        } else {
+            rows.push(row);
+        }
+        println!("RSDB Actor: {id} ({} rows, {})", rows.len(), if sorted { "sorted by __RowId" } else { "appended" });
+    }
     let rsdb_rel = rel_of(&a.romfs, &rsdb_path);
     let rsdb_bytes = byml::to_bytes(&table, version, false)?;
     sizes.insert(rsdb_rel.clone(), (rsdb_bytes.len(), Some(rsdb_path.clone())));
@@ -582,9 +631,9 @@ fn install_bgm(a: &Args, mod_root: &Path, sizes: &mut BTreeMap<String, (usize, O
 fn patch_general_format(a: &Args, mod_root: &Path, sizes: &mut BTreeMap<String, (usize, Option<PathBuf>)>) -> Result<()> {
     let course_base = mkwtrack::banc::course_base(&a.course);
     let mut cam = None;
-    if let (Some(map_p), Some(kmp_p)) = (&a.map_brres, &a.kmp_path) {
+    if let Some(kmp_p) = &a.kmp_path {
         let tex_name = format!("MiniMap_{course_base}");
-        let (bntx, built_cam) = minimap::build(map_p, kmp_p, &tex_name, a.at.to_array(), a.rotate[1])?;
+        let (bntx, built_cam) = minimap::build(kmp_p, &tex_name, a.at.to_array(), a.rotate[1])?;
         let rel = format!("Layout/{tex_name}.Nin_Ounce_NVN2.bntx.zs");
         fs::create_dir_all(mod_root.join("Layout"))?;
         fs::write(mod_root.join(&rel), compress(&bntx)?)?;
@@ -819,6 +868,9 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
     let mut lap_groups: Vec<(usize, usize, Vec<usize>)> = vec![];
     let mut item_boxes: Vec<Vec3> = vec![];
     let mut fountains: Vec<Vec3> = vec![];
+    // Escalator signs, each with its turn around Y, when `model` wrote their model.
+    let mut signs: Vec<(Vec3, f32)> = vec![];
+    let has_signs = a.model.with_file_name(sign::model_file()).is_file();
     let mut parking_cars: Vec<(Vec3, f32, Option<Vec<Vec3>>)> = vec![];
     let mut kmp_origin = [0.0f64; 3];
     if let Some(kp) = &a.kmp_path {
@@ -834,6 +886,9 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
             let (rx, rz) = rot_y(x, z);
             [a.at.x + rx, a.at.y + y, a.at.z + rz]
         };
+        if has_signs {
+            signs = sign::spots(&parsed).into_iter().map(|(p, turn)| (Vec3::from(to_world(p)), turn as f32 + yaw)).collect();
+        }
         let enpt = parsed.rows("ENPT");
         let enph = parsed.rows("ENPH");
         let all_enpt_world: Vec<[f32; 3]> = enpt.iter().map(|r| to_world(kmp::vec3(r, "pos"))).collect();
@@ -1123,12 +1178,22 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
     }
     let mut placed_fountains = 0usize;
     for pos in fountains {
+        document.add_actor(catalog, "EffectObj_StraightFountain_00", pos, 0.0).ok_or("missing straight fountain actor")?;
         if let Some(h) = document.add_actor(catalog, "EffectObj_PeachBeachFountain_00", pos, 0.0) {
             if let Some(slot) = document.actors_mut().iter_mut().find(|x| x.u64_of("Hash") == Some(h)) {
                 slot.insert("Translate", Byml::floats(&pos.to_array()));
                 placed_fountains += 1;
             }
         }
+    }
+
+    // The escalator signs, as the copy of the shipped road-works sign that karts knock over.
+    let shipped_sign = sign::actor(sign::SHIPPED);
+    for &(pos, turn) in &signs {
+        let h = document.add_actor(catalog, &shipped_sign, pos, turn).ok_or("road-works sign missing from catalog")?;
+        let slot = document.actors_mut().iter_mut().find(|x| x.u64_of("Hash") == Some(h)).ok_or("added sign not found")?;
+        rename(slot, sign::SHIPPED, sign::PART);
+        slot.insert("Translate", Byml::floats(&pos.to_array()));
     }
 
     // 6. Place Mario Kart World dash panels (`CmnObj_DashBoard000_C_00`) at every Wii `ef_dushBoard` pad.
@@ -1169,6 +1234,8 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
         // `CmnObj_DashBoard000_C` is 10.12 m wide and 4.7 m long with its origin at the back
         // edge (z from -0.1 to 4.6), so it is anchored at the pad's back edge and scaled to the
         // pad's footprint along the driving direction.
+        // Far enough above the Wii pad that the two don't fight for depth seen from afar.
+        const DASH_PANEL_LIFT: f32 = 0.06;
         const PANEL_WIDTH: f32 = 10.12;
         const PANEL_LENGTH: f32 = 4.7;
         for (verts, sum_n) in pads {
@@ -1199,7 +1266,7 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
             let origin = center + right * ((s0 + s1) / 2.0) + fwd * t0;
             if let Some(h) = document.add_actor(catalog, "CmnObj_DashBoard000_C_00", origin, pad_yaw) {
                 if let Some(slot) = document.actors_mut().iter_mut().find(|x| x.u64_of("Hash") == Some(h)) {
-                    slot.insert("Translate", Byml::floats(&[origin.x, origin.y + 0.02, origin.z]));
+                    slot.insert("Translate", Byml::floats(&[origin.x, origin.y + DASH_PANEL_LIFT, origin.z]));
                     slot.insert("Rotate", Byml::floats(&[pitch, pad_yaw, 0.0]));
                     slot.insert("Scale", Byml::floats(&[(s1 - s0) / PANEL_WIDTH, 1.0, (t1 - t0) / PANEL_LENGTH]));
                     println!("dash panel at ({:.1}, {:.1}, {:.1}): {:.1} x {:.1} m, pitch {:.2}", origin.x, origin.y, origin.z, s1 - s0, t1 - t0, pitch);
@@ -1249,9 +1316,10 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
     }
 
     println!(
-        "strip-race: removed {stripped} donor actors, relocated {} StartPositions, placed {placed_boxes} item boxes, {placed_fountains} fountains, {placed_dash} DashBoards, {placed_cars} moving cars ({} rails), {} ENPT / {} CKPT pts",
+        "strip-race: removed {stripped} donor actors, relocated {} StartPositions, placed {placed_boxes} item boxes, {placed_fountains} fountains, {placed_dash} DashBoards, {placed_cars} moving cars ({} rails), {} escalator signs, {} ENPT / {} CKPT pts",
         document.actors().iter().filter(|x| x.str_or("Name", "") == "StartPosition").count(),
         car_rail_starts.len(),
+        signs.len(),
         kmp_enpt_loop.len(),
         kmp_ckpt_loop.len(),
     );
@@ -1285,7 +1353,8 @@ fn write_sizes(a: &Args, mod_root: &Path, sizes: &BTreeMap<String, (usize, Optio
 /// Rails for the Wii checkpoint branches the full-width loop skips (the shortcut tunnel), so
 /// karts on them stay on the lap path. Each is entered from the loop node nearest where the Wii
 /// branch leaves and leads back to the loop node nearest where it rejoins, with gates at least
-/// `LAP_SIDE_RAIL_MIN_WIDTH` wide. The loop itself is unchanged.
+/// `LAP_SIDE_RAIL_MIN_WIDTH` wide. The loop is cut into rails at those nodes (`split_lap_at`),
+/// as shipped courses fork only from a rail's last point and merge only into a rail's first.
 fn lap_side_rails(lap: &mut Byml, gates: &[([f32; 3], f32, Vec<usize>, [f32; 2])], groups: &[(usize, usize, Vec<usize>)]) -> Vec<Byml> {
     let mut rails = build_lap_rails(lap, gates, groups);
     if rails.len() < 2 {
@@ -1307,6 +1376,7 @@ fn lap_side_rails(lap: &mut Byml, gates: &[([f32; 3], f32, Vec<usize>, [f32; 2])
         l
     };
     let mut entries = vec![];
+    let mut merges = vec![];
     for rail in &mut rails {
         let pts = rail.array_mut("Points");
         for p in pts.iter_mut() {
@@ -1324,6 +1394,7 @@ fn lap_side_rails(lap: &mut Byml, gates: &[([f32; 3], f32, Vec<usize>, [f32; 2])
             p.insert("Links", Byml::Array(vec![link(last, to)]));
         }
         entries.push((from, first));
+        merges.push(to);
     }
     for p in lap.array_mut("Points") {
         let Some(h) = p.u64_of("Hash") else { continue };
@@ -1334,7 +1405,61 @@ fn lap_side_rails(lap: &mut Byml, gates: &[([f32; 3], f32, Vec<usize>, [f32; 2])
             }
         }
     }
-    rails
+    let forks: Vec<u64> = entries.iter().map(|e| e.0).collect();
+    let mut out = split_lap_at(lap, &forks, &merges);
+    out.extend(rails);
+    out
+}
+
+/// Cut the lap loop `lap` into rails so each node in `forks` ends a rail and each node in
+/// `merges` starts one. Each rail's last node links first to the next rail's first node, and the
+/// points of each new rail name it as their parent. `lap` keeps the first rail, with the loop's
+/// start node; the others are returned.
+fn split_lap_at(lap: &mut Byml, forks: &[u64], merges: &[u64]) -> Vec<Byml> {
+    let rail_hash = |s: usize| 0x00C0_C0A2_0000_0000 | s as u64;
+    let uuid = |h: u64| format!("c0c0a000-0000-4000-8000-{:012x}", h & 0xFFFF_FFFF_FFFF);
+    let pts = std::mem::take(lap.array_mut("Points"));
+    let n = pts.len();
+    let index = |h: u64| pts.iter().position(|p| p.u64_of("Hash") == Some(h));
+    let mut cuts: Vec<usize> = forks.iter().filter_map(|&h| index(h)).map(|i| i + 1).chain(merges.iter().filter_map(|&h| index(h))).filter(|&i| i > 0 && i < n).collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let bounds: Vec<(usize, usize)> = std::iter::once(0).chain(cuts.iter().copied()).zip(cuts.iter().copied().chain(std::iter::once(n))).collect();
+    let link_to = |src: u64, dst: u64| {
+        let mut l = Byml::map();
+        l.insert("Dst", Byml::U64(dst));
+        l.insert("Gyaml", Byml::Str("Work/Gyml/LinkDefGParam/BasicSignal.gear__LinkDefGParam.gyml".into()));
+        l.insert("Name", Byml::Str("BasicSignal".into()));
+        l.insert("Src", Byml::U64(src));
+        l
+    };
+    let mut segments: Vec<Vec<Byml>> = bounds.iter().map(|&(s, e)| pts[s..e].to_vec()).collect();
+    for k in 0..segments.len().saturating_sub(1) {
+        let Some(next) = segments[k + 1].first().and_then(|p| p.u64_of("Hash")) else { continue };
+        let Some(last) = segments[k].last_mut() else { continue };
+        let Some(h) = last.u64_of("Hash") else { continue };
+        match last.get_mut("Links").and_then(Byml::as_array_mut) {
+            Some(links) => links.insert(0, link_to(h, next)),
+            None => last.insert("Links", Byml::Array(vec![link_to(h, next)])),
+        }
+    }
+    let template = lap.clone();
+    let mut rest = segments.split_off(1.min(segments.len()));
+    *lap.array_mut("Points") = segments.pop().unwrap_or_default();
+    rest.iter_mut()
+        .enumerate()
+        .map(|(k, seg)| {
+            let h = rail_hash(k + 1);
+            for p in seg.iter_mut().filter(|p| p.get("Parent").is_some()) {
+                p.insert("Parent", Byml::U64(h));
+            }
+            let mut rail = template.clone();
+            rail.insert("Hash", Byml::U64(h));
+            rail.insert("InstanceId", Byml::Str(uuid(h)));
+            rail.insert("Points", Byml::Array(std::mem::take(seg)));
+            rail
+        })
+        .collect()
 }
 
 /// Rebuild `LapPathGraph` from the Wii checkpoints: one node per CKPT, gates as wide as each
@@ -1429,4 +1554,56 @@ fn build_lap_rails(template: &Byml, gates: &[([f32; 3], f32, Vec<usize>, [f32; 2
             rail
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_info_casts_live_shadows() {
+        let mut root = Byml::Map(BTreeMap::new());
+        root.insert("ModelExistenceDefinition", Byml::Str("RemovableStatic".into()));
+        root.insert("BakeLightInfo", Byml::Str("Work/Gyml/BakeLightList/Other.gear__BakeLightList.gyml".into()));
+        root.insert("SingleActorBakeInfo", Byml::Str("Work/Gyml/BakeSingleActorInfoGParam/Other.gyml".into()));
+        root.insert("ModelResource", Byml::Array(vec![]));
+        cast_live_shadows(&mut root);
+        assert_eq!(root.get("ModelExistenceDefinition").and_then(Byml::as_str), Some("ImmovableDynamic"));
+        assert!(root.get("BakeLightInfo").is_none() && root.get("SingleActorBakeInfo").is_none());
+        assert!(root.get("ModelResource").is_some());
+    }
+
+    #[test]
+    fn lap_forks_and_merges_at_rail_ends() {
+        let point = |h: u64, links: &[u64]| {
+            let mut p = Byml::map();
+            p.insert("Hash", Byml::U64(h));
+            p.insert("Parent", Byml::U64(1));
+            if !links.is_empty() {
+                p.insert("Links", Byml::Array(links.iter().map(|&d| {
+                    let mut l = Byml::map();
+                    l.insert("Dst", Byml::U64(d));
+                    l
+                }).collect()));
+            }
+            p
+        };
+        let mut lap = Byml::map();
+        lap.insert("Hash", Byml::U64(1));
+        // Ten nodes, 100 to 109, the last closing the loop; node 103 also forks to a side rail
+        // (900) that comes back at node 107.
+        let pts: Vec<Byml> = (100..110).map(|h| point(h, if h == 109 { &[100] } else if h == 103 { &[900] } else { &[] })).collect();
+        lap.insert("Points", Byml::Array(pts));
+        let rails = split_lap_at(&mut lap, &[103], &[107]);
+        let hashes = |r: &Byml| r.array("Points").iter().filter_map(|p| p.u64_of("Hash")).collect::<Vec<_>>();
+        let dsts = |p: &Byml| p.array("Links").iter().filter_map(|l| l.u64_of("Dst")).collect::<Vec<_>>();
+        assert_eq!(hashes(&lap), [100, 101, 102, 103]);
+        assert_eq!(rails.iter().map(hashes).collect::<Vec<_>>(), [vec![104, 105, 106], vec![107, 108, 109]]);
+        // The fork keeps going round the loop as well as into the side rail.
+        assert_eq!(dsts(&lap.array("Points")[3]), [104, 900]);
+        assert_eq!(dsts(&rails[0].array("Points")[2]), [107]);
+        assert_eq!(dsts(&rails[1].array("Points")[2]), [100]);
+        assert!(rails.iter().all(|r| r.array("Points").iter().all(|p| p.u64_of("Parent") == r.u64_of("Hash"))));
+        assert!(rails.iter().all(|r| r.u64_of("Hash") != Some(1)));
+    }
 }

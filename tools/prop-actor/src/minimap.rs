@@ -1,7 +1,11 @@
-//! Rasterize a Mario Kart Wii `map_model.brres` into a Switch 2 `MiniMap_*.Nin_Ounce_NVN2.bntx.zs`
-//! texture and compute the matching `MiniMapCourseGParam` orthographic camera.
+//! Draw a Switch 2 `MiniMap_*.Nin_Ounce_NVN2.bntx.zs` from a Mario Kart Wii course's enemy route
+//! (`ENPT`/`ENPH` in `course.kmp`) and compute the matching `MiniMapCourseGParam` camera.
+//!
+//! The style follows the shipped minimaps: a flat light-grey road with soft black shading around
+//! it and a checkered start line across it. Floors are drawn from the lowest up, so upper floors
+//! and the ramps to them shade the floors they pass over.
 
-use crate::{bntx_writer, brres, convert, kmp};
+use crate::{bntx_writer, convert, kmp};
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -20,23 +24,26 @@ pub struct MinimapCamera {
     pub tex_h: i32,
 }
 
-fn edge(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
-    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
-}
+/// Pixels along the map's longer side.
+const LONG_SIDE: usize = 512;
+/// Road width in pixels, as on the shipped maps (33 px across a 444 px Moo Moo Meadows map).
+const ROAD_WIDTH: f64 = 22.0;
+/// Road and shading colours sampled from the shipped maps.
+const ROAD_GREY: f64 = 226.0;
+const SHADE_ALPHA: f64 = 110.0;
+/// How far the shading reaches past the road edge, and its offset down and right, in pixels.
+const SHADE_REACH: f64 = 8.0;
+const SHADE_OFFSET: [f64; 2] = [1.5, 2.0];
+/// Wii heights above this belong to the upper floor (the lower floor is at 1000 to 1400).
+const UPPER_FLOOR_Y: f64 = 2000.0;
+/// Checker square size of the start line, in pixels.
+const CHECKER: f64 = 4.0;
 
-/// Render `map_model.brres` (anchored by `course.kmp` `KTPT[0]` and placed at world `at` with
-/// `yaw_rad`) into an uncompressed Switch 2 BNTX buffer plus its world-space camera parameters.
-pub fn build(
-    map_brres_path: &Path,
-    kmp_path: &Path,
-    tex_name: &str,
-    at: [f32; 3],
-    yaw_rad: f32,
-) -> Result<(Vec<u8>, MinimapCamera)> {
-    let map = brres::load(&fs::read(map_brres_path)?)?;
-    let parsed_kmp = kmp::parse(&fs::read(kmp_path)?)?;
-    let origin = parsed_kmp.start().ok_or("KMP has no KTPT start point")?;
-
+/// Draw the enemy route of `course.kmp` (placed at world `at` with `yaw_rad`, anchored by its
+/// `KTPT[0]`) into an uncompressed BNTX plus its world-space camera parameters.
+pub fn build(kmp_path: &Path, tex_name: &str, at: [f32; 3], yaw_rad: f32) -> Result<(Vec<u8>, MinimapCamera)> {
+    let parsed = kmp::parse(&fs::read(kmp_path)?)?;
+    let origin = parsed.start().ok_or("KMP has no KTPT start point")?;
     let (cy, sy) = ((yaw_rad as f64).cos(), (yaw_rad as f64).sin());
     let to_world = |p: [f64; 3]| -> [f64; 2] {
         let x = (p[0] - origin[0]) * convert::SCALE[0];
@@ -45,129 +52,106 @@ pub fn build(
         [at[0] as f64 + rx, at[2] as f64 + rz]
     };
 
-    let mut tris: Vec<[[f64; 2]; 3]> = Vec::new();
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_z = f64::INFINITY;
-    let mut max_z = f64::NEG_INFINITY;
-
-    for m in &map.models {
-        for obj in &m.objects {
-            for t in obj.indices.chunks_exact(3) {
-                let p = [
-                    to_world(obj.positions[t[0] as usize]),
-                    to_world(obj.positions[t[1] as usize]),
-                    to_world(obj.positions[t[2] as usize]),
-                ];
-                for q in &p {
-                    min_x = min_x.min(q[0]);
-                    max_x = max_x.max(q[0]);
-                    min_z = min_z.min(q[1]);
-                    max_z = max_z.max(q[1]);
-                }
-                tris.push(p);
-            }
-        }
-    }
-    if tris.is_empty() {
-        return Err("map_model.brres contains no triangles".into());
-    }
-
-    let (tex_w, tex_h) = (384usize, 512usize);
-    let center_x = (min_x + max_x) * 0.5;
-    let center_z = (min_z + max_z) * 0.5;
-    let span_x = (max_x - min_x).max(10.0) * 1.15;
-    let span_z = (max_z - min_z).max(10.0) * 1.15;
-    let aspect = tex_h as f64 / tex_w as f64;
-    let cam_size_x = span_x.max(span_z / aspect);
-    let cam_size_z = cam_size_x * aspect;
-
-    let world_to_px = |p: [f64; 2]| -> [f64; 2] {
-        let u = (p[0] - center_x) / cam_size_x + 0.5;
-        let v = (p[1] - center_z) / cam_size_z + 0.5;
-        [u * tex_w as f64, v * tex_h as f64]
-    };
-
-    // Rasterize filled road mask.
-    let mut mask = vec![0u8; tex_w * tex_h];
-    for t in &tris {
-        let p0 = world_to_px(t[0]);
-        let p1 = world_to_px(t[1]);
-        let p2 = world_to_px(t[2]);
-        let area = edge(p0[0], p0[1], p1[0], p1[1], p2[0], p2[1]);
-        if area.abs() < 1e-6 {
+    // Route segments: along each group, then from each group's end to the groups that follow.
+    let pts = parsed.rows("ENPT");
+    let groups = parsed.rows("ENPH");
+    let pos = |i: usize| kmp::vec3(&pts[i], "pos");
+    let mut segs: Vec<([f64; 3], [f64; 3])> = vec![];
+    for g in groups {
+        let (start, len) = (g["start"][0] as usize, g["length"][0] as usize);
+        if len == 0 || start + len > pts.len() {
             continue;
         }
-        let sign = if area > 0.0 { 1.0 } else { -1.0 };
-        let x0 = p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as usize;
-        let x1 = p0[0].max(p1[0]).max(p2[0]).ceil().min((tex_w - 1) as f64) as usize;
-        let y0 = p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as usize;
-        let y1 = p0[1].max(p1[1]).max(p2[1]).ceil().min((tex_h - 1) as f64) as usize;
-        for y in y0..=y1 {
-            let py = y as f64 + 0.5;
-            for x in x0..=x1 {
-                let px = x as f64 + 0.5;
-                let e0 = edge(p0[0], p0[1], p1[0], p1[1], px, py) * sign;
-                let e1 = edge(p1[0], p1[1], p2[0], p2[1], px, py) * sign;
-                let e2 = edge(p2[0], p2[1], p0[0], p0[1], px, py) * sign;
-                if e0 >= -0.25 && e1 >= -0.25 && e2 >= -0.25 {
-                    mask[y * tex_w + x] = 1;
+        for i in start..start + len - 1 {
+            segs.push((pos(i), pos(i + 1)));
+        }
+        for &n in g["next"].iter().filter(|&&n| n != 255.0) {
+            if let Some(next) = groups.get(n as usize) {
+                let first = next["start"][0] as usize;
+                if first < pts.len() {
+                    segs.push((pos(start + len - 1), pos(first)));
                 }
             }
         }
     }
+    if segs.is_empty() {
+        return Err("KMP has no enemy route".into());
+    }
 
-    // Add a crisp white outline + dark outer contour around the road silhouette so it reads
-    // clearly over both bright sunlit ground and darker indoor floors.
-    let mut rgba = vec![0u8; tex_w * tex_h * 4];
-    for y in 0..tex_h {
-        for x in 0..tex_w {
-            let i = (y * tex_w + x) * 4;
-            if mask[y * tex_w + x] != 0 {
-                rgba[i..i + 4].copy_from_slice(&[190, 195, 205, 215]);
-                continue;
-            }
-            let mut min_d2 = 999isize;
-            for dy in -5isize..=5 {
-                let ny = y as isize + dy;
-                if ny < 0 || ny >= tex_h as isize {
+    let (mut min, mut max) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for p in segs.iter().flat_map(|s| [to_world(s.0), to_world(s.1)]) {
+        for k in 0..2 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
+    let span = [(max[0] - min[0]).max(10.0), (max[1] - min[1]).max(10.0)];
+    // Room around the route for the road and its shading.
+    let margin = (ROAD_WIDTH / 2.0 + SHADE_REACH + 4.0) / LONG_SIDE as f64;
+    let world_per_px = span[0].max(span[1]) / (LONG_SIDE as f64 * (1.0 - 2.0 * margin));
+    let size = |s: f64| (((s / world_per_px) + 2.0 * margin * LONG_SIDE as f64) / 4.0).ceil() as usize * 4;
+    let (tex_w, tex_h) = (size(span[0]).min(LONG_SIDE), size(span[1]).min(LONG_SIDE));
+    let (center_x, center_z) = ((min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0);
+    let cam_size_x = tex_w as f64 * world_per_px;
+    let to_px = |p: [f64; 3]| {
+        let w = to_world(p);
+        [(w[0] - center_x) / world_per_px + tex_w as f64 / 2.0, (w[1] - center_z) / world_per_px + tex_h as f64 / 2.0]
+    };
+
+    // Lower floor first, then the upper floor with the ramps that reach it.
+    let upper = |s: &([f64; 3], [f64; 3])| s.0[1].max(s.1[1]) > UPPER_FLOOR_Y;
+    let layers = [false, true].map(|layer| segs.iter().filter(|s| upper(s) == layer)
+        .map(|s| (to_px(s.0), to_px(s.1), s.0[1], s.1[1])).collect::<Vec<_>>());
+    let mut rgba = vec![0f64; tex_w * tex_h * 4];
+    for (layer, lines) in layers.iter().enumerate() {
+        if lines.is_empty() {
+            continue;
+        }
+        let half = ROAD_WIDTH / 2.0;
+        for py in 0..tex_h {
+            for px in 0..tex_w {
+                let (x, y) = (px as f64 + 0.5, py as f64 + 0.5);
+                let (d, _) = nearest(lines, [x, y]);
+                if d > half + SHADE_REACH + 3.0 {
                     continue;
                 }
-                for dx in -5isize..=5 {
-                    let d2 = dx * dx + dy * dy;
-                    if d2 > 25 || d2 >= min_d2 {
-                        continue;
-                    }
-                    let nx = x as isize + dx;
-                    if nx >= 0 && nx < tex_w as isize && mask[ny as usize * tex_w + nx as usize] != 0 {
-                        min_d2 = d2;
-                    }
+                let (ds, top) = nearest(lines, [x - SHADE_OFFSET[0], y - SHADE_OFFSET[1]]);
+                let fade = (1.0 - ((ds - half) / SHADE_REACH).clamp(0.0, 1.0)).powi(2);
+                let joins_ramp = layer == 1 && {
+                    let (distance, bottom) = nearest(&layers[0], [x, y]);
+                    distance <= half + 0.5 && top - bottom < 1000.0
+                };
+                if !joins_ramp {
+                    over(&mut rgba[(py * tex_w + px) * 4..][..4], [0.0; 3], SHADE_ALPHA / 255.0 * fade);
                 }
-            }
-            if min_d2 <= 10 {
-                rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 245]);
-            } else if min_d2 <= 20 {
-                rgba[i..i + 4].copy_from_slice(&[28, 32, 42, 190]);
+                let cover = (half - d + 0.5).clamp(0.0, 1.0);
+                over(&mut rgba[(py * tex_w + px) * 4..][..4], [ROAD_GREY; 3], cover);
             }
         }
     }
 
-    // Draw a subtle start/finish bar at `at`.
-    let sp = world_to_px([at[0] as f64, at[2] as f64]);
-    let sx = sp[0].round() as isize;
-    let sy = sp[1].round() as isize;
-    for dy in -2isize..=2 {
-        for dx in -10isize..=10 {
-            let (px, py) = (sx + dx, sy + dy);
-            if px >= 0 && px < tex_w as isize && py >= 0 && py < tex_h as isize {
-                let i = (py as usize * tex_w + px as usize) * 4;
-                let check = ((dx + 10) / 3 + (dy + 2) / 2) & 1 == 0;
-                rgba[i..i + 4].copy_from_slice(if check { &[255, 255, 255, 255] } else { &[40, 40, 48, 255] });
+    // A checkered start line across the road at the start point, square to the route there.
+    let grid = to_px(origin);
+    let (a, b, start) = layers.iter().flatten().filter(|l| sq(l.0, l.1) > 1e-10)
+        .map(|&(a, b, _, _)| (a, b, project(grid, a, b).0))
+        .min_by(|p, q| sq(grid, p.2).total_cmp(&sq(grid, q.2))).ok_or("empty start straight")?;
+    let len = sq(a, b).sqrt();
+    let fwd = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+    let side = [-fwd[1], fwd[0]];
+    for py in 0..tex_h {
+        for px in 0..tex_w {
+            let r = [px as f64 + 0.5 - start[0], py as f64 + 0.5 - start[1]];
+            let (along, across) = (r[0] * fwd[0] + r[1] * fwd[1], r[0] * side[0] + r[1] * side[1]);
+            if along.abs() > CHECKER || across.abs() > ROAD_WIDTH / 2.0 - 1.0 {
+                continue;
             }
+            let dark = ((along / CHECKER).floor() as i64 + (across / CHECKER).floor() as i64).rem_euclid(2) == 0;
+            over(&mut rgba[(py * tex_w + px) * 4..][..4], if dark { [0.0; 3] } else { [255.0; 3] }, 1.0);
         }
     }
 
-    let bntx = bntx_writer::build_ui_single_mip(tex_name, tex_w, tex_h, &rgba, true, [2, 3, 4, 5]);
+    let bytes: Vec<u8> = rgba.iter().map(|&v| v.round().clamp(0.0, 255.0) as u8).collect();
+    let bntx = bntx_writer::build_ui_single_mip(tex_name, tex_w, tex_h, &bytes, true, [2, 3, 4, 5]);
     let cam = MinimapCamera {
         center_x: center_x as f32,
         center_z: center_z as f32,
@@ -176,4 +160,41 @@ pub fn build(
         tex_h: tex_h as i32,
     };
     Ok((bntx, cam))
+}
+
+fn sq(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
+}
+
+fn project(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> ([f64; 2], f64) {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let t = (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / (ab[0] * ab[0] + ab[1] * ab[1]).max(1e-12)).clamp(0.0, 1.0);
+    ([a[0] + ab[0] * t, a[1] + ab[1] * t], t)
+}
+
+type Line = ([f64; 2], [f64; 2], f64, f64);
+
+fn nearest(lines: &[Line], p: [f64; 2]) -> (f64, f64) {
+    let mut best = (f64::INFINITY, 0.0);
+    for &(a, b, low, high) in lines {
+        let (point, t) = project(p, a, b);
+        let d = sq(p, point);
+        if d < best.0 {
+            best = (d, low + t * (high - low));
+        }
+    }
+    (best.0.sqrt(), best.1)
+}
+
+/// Blend `rgb` at `alpha` over a straight-alpha RGBA pixel stored as 0-255 floats.
+fn over(px: &mut [f64], rgb: [f64; 3], alpha: f64) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let (da, sa) = (px[3] / 255.0, alpha);
+    let oa = sa + da * (1.0 - sa);
+    for c in 0..3 {
+        px[c] = (rgb[c] * sa + px[c] * da * (1.0 - sa)) / oa;
+    }
+    px[3] = oa * 255.0;
 }

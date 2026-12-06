@@ -279,6 +279,8 @@ fn draw_list(d: &[u8], mut p: usize, xlu: bool) -> Result<Vec<Draw>> {
 #[derive(Debug, Clone)]
 pub struct Material {
     pub name: String,
+    /// Drawn from both sides (cull mode 0).
+    pub double_sided: bool,
     /// Alpha-tested: depth is tested after texturing rather than before.
     pub cutout: bool,
     /// Texture names, one per layer.
@@ -310,6 +312,7 @@ fn material(d: &[u8], off: usize) -> Result<Material> {
     }
     Ok(Material {
         name: cstr(d, rel(off, r.i32(off + 0x08)?)),
+        double_sided: r.u32(off + 0x18)? == 0,
         cutout: r.u8(off + 0x1C)? == 0,
         textures,
         wraps,
@@ -527,6 +530,9 @@ pub struct Model {
 pub struct Brres {
     pub models: Vec<Model>,
     pub textures: BTreeMap<String, Texture>,
+    /// Texture scrolls from the SRT0 animations: for each material, the layers they move and how
+    /// far each moves its texture coordinates (S, T) per frame.
+    pub scrolls: BTreeMap<String, BTreeMap<usize, [f64; 2]>>,
 }
 
 fn folders(d: &[u8]) -> Result<BTreeMap<String, usize>> {
@@ -562,11 +568,72 @@ pub fn load_textures(d: &[u8]) -> Result<BTreeMap<String, Texture>> {
     textures(d, &folders(d)?)
 }
 
-/// Every model and decoded texture.
+/// The translation speed of each texture layer an SRT0 animation scrolls, from its first and
+/// last keyframes. Scale and rotation tracks are left out, and a fixed translation moves nothing.
+fn scrolls(d: &[u8], folders: &BTreeMap<String, usize>) -> Result<BTreeMap<String, BTreeMap<usize, [f64; 2]>>> {
+    let r = Be(d);
+    let mut out: BTreeMap<String, BTreeMap<usize, [f64; 2]>> = BTreeMap::new();
+    let Some(&off) = folders.get("AnmTexSrt(NW4R)") else { return Ok(out) };
+    for (name, s) in group(d, off)? {
+        if d.get(s..s + 4) != Some(b"SRT0") {
+            return Err(format!("{name}: not an SRT0"));
+        }
+        for (mat, m) in group(d, s + r.u32(s + 0x10)? as usize)? {
+            let used = r.u32(m + 4)?;
+            let mut slot = m + 0x0C;
+            for layer in 0..8 {
+                if used & (1 << layer) == 0 {
+                    continue;
+                }
+                let t = m + r.u32(slot)? as usize;
+                slot += 4;
+                // Flags: 2 no scale, 4 no rotation, 8 no translation, 0x10 one scale for both
+                // axes, 0x100 and 0x200 a fixed translation in S and T. Each track that is there
+                // takes one word, a value when fixed and an offset to its keyframes otherwise.
+                let code = r.u32(t)?;
+                if code & 8 != 0 {
+                    continue;
+                }
+                let mut p = t + 4;
+                if code & 2 == 0 {
+                    p += if code & 0x10 == 0 { 8 } else { 4 };
+                }
+                if code & 4 == 0 {
+                    p += 4;
+                }
+                let mut speed = [0.0; 2];
+                for (k, fixed) in [(0, code & 0x100 != 0), (1, code & 0x200 != 0)] {
+                    let at = p + 4 * k;
+                    if !fixed {
+                        speed[k] = key_speed(d, at + r.u32(at)? as usize)?;
+                    }
+                }
+                if speed != [0.0; 2] {
+                    out.entry(mat.clone()).or_default().insert(layer, speed);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The mean change per frame of an SRT0 keyframe track (a u16 count, padding, an f32 frame
+/// scale, then frame, value and tangent for each key) from its first key to its last.
+fn key_speed(d: &[u8], o: usize) -> Result<f64> {
+    let r = Be(d);
+    let n = r.u16(o)? as usize;
+    if n < 2 {
+        return Ok(0.0);
+    }
+    let key = |i: usize| -> Result<(f64, f64)> { Ok((r.f32(o + 8 + 12 * i)? as f64, r.f32(o + 12 + 12 * i)? as f64)) };
+    let ((f0, v0), (f1, v1)) = (key(0)?, key(n - 1)?);
+    Ok(if f1 > f0 { (v1 - v0) / (f1 - f0) } else { 0.0 })
+}
+/// Every model, decoded texture and texture scroll.
 pub fn load(d: &[u8]) -> Result<Brres> {
     let r = Be(d);
     let folders = folders(d)?;
-    let mut out = Brres { models: vec![], textures: textures(d, &folders)? };
+    let mut out = Brres { models: vec![], textures: textures(d, &folders)?, scrolls: scrolls(d, &folders)? };
     let Some(&models) = folders.get("3DModels(NW4R)") else { return Ok(out) };
     for (name, moff) in group(d, models)? {
         if d.get(moff..moff + 4) != Some(b"MDL0") {
@@ -612,6 +679,43 @@ mod tests {
         d[0x20..0x24].copy_from_slice(&fmt.to_be_bytes());
         d.extend(data);
         d
+    }
+
+    #[test]
+    fn reads_srt0_scroll_speeds() {
+        // One SRT0 that scrolls layer 0 of `water_m` by one repeat along T every 64 frames, with
+        // a fixed S translation, as Coconut Mall's fountain water does.
+        let mut d = vec![0u8; 0x3A0];
+        let put = |d: &mut Vec<u8>, o: usize, v: u32| d[o..o + 4].copy_from_slice(&v.to_be_bytes());
+        let name = |d: &mut Vec<u8>, o: usize, s: &str| {
+            d[o - 4..o].copy_from_slice(&(s.len() as u32).to_be_bytes());
+            d[o..o + s.len()].copy_from_slice(s.as_bytes());
+        };
+        // Index groups: count at +4, then a root entry and one entry whose name and data
+        // offsets (+8 and +12) count from the group's start.
+        put(&mut d, 0x04, 1);
+        put(&mut d, 0x20, 0x100);
+        put(&mut d, 0x24, 0x200);
+        name(&mut d, 0x100, "course3");
+        d[0x200..0x204].copy_from_slice(b"SRT0");
+        put(&mut d, 0x210, 0x40);
+        put(&mut d, 0x244, 1);
+        put(&mut d, 0x260, 0xC0);
+        put(&mut d, 0x264, 0x100);
+        name(&mut d, 0x300, "water_m");
+        put(&mut d, 0x344, 1);
+        put(&mut d, 0x34C, 0x20);
+        put(&mut d, 0x360, 0x1F7);
+        put(&mut d, 0x368, 0x18);
+        put(&mut d, 0x380, 2 << 16);
+        for (i, (frame, value)) in [(0.0f32, 0.0f32), (64.0, 1.0)].into_iter().enumerate() {
+            put(&mut d, 0x388 + 12 * i, frame.to_bits());
+            put(&mut d, 0x38C + 12 * i, value.to_bits());
+        }
+        let folders = BTreeMap::from([("AnmTexSrt(NW4R)".to_string(), 0)]);
+        let scrolls = scrolls(&d, &folders).unwrap();
+        assert_eq!(scrolls["water_m"][&0], [0.0, 1.0 / 64.0]);
+        assert_eq!(scrolls.len(), 1);
     }
 
     #[test]

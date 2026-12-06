@@ -2,7 +2,7 @@
 
 use crate::bfres_writer::{self, Donor, Part};
 use crate::phive_writer::{self, CollisionTri};
-use crate::{bntx_writer, brres, kcl, kmp, upscale};
+use crate::{bntx_writer, brres, kcl, kmp, sign, upscale};
 use mkwtrack::byml::{self, Byml};
 use mkwtrack::io::{compress, read_file};
 use serde_json::json;
@@ -22,7 +22,7 @@ pub fn switch_tex_name(wii_name: &str, kind: &str) -> String {
 }
 
 /// Write `raw`, zstd-compressed when the name ends in `.zs`.
-fn write_maybe_zs(path: &Path, raw: &[u8]) -> Result<()> {
+pub(crate) fn write_maybe_zs(path: &Path, raw: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -59,6 +59,7 @@ pub fn textures(args: &[String]) -> Result<()> {
     let mut manifest = BTreeMap::new();
     let mut total_raw = 0;
     let (mut found, mut imgs) = (vec![], vec![]);
+    let mut lightmap = None;
     // Textures of translucent Wii materials, which keep their alpha in the albedo.
     let mut translucent = std::collections::BTreeSet::new();
     for bp in brres_paths {
@@ -97,6 +98,9 @@ pub fn textures(args: &[String]) -> Result<()> {
             if found.iter().any(|(n, _)| n == &wii_name) {
                 continue;
             }
+            if wii_name == LIGHTMAP_TEX {
+                lightmap = Some((lightmap_occ(&tex.rgba), tex.width as usize, tex.height as usize));
+            }
             // Lift Wii's muted palette toward Mario Kart World's saturated daylight look
             // (1.16x saturation and 0.90x exposure headroom to prevent midday blowout).
             let mut lifted = tex.rgba.clone();
@@ -121,6 +125,14 @@ pub fn textures(args: &[String]) -> Result<()> {
             if wii_name == ROAD_LINE_TEX {
                 for y in 0..(height * 3 / 16) {
                     for x in 0..(width * 29 / 32) {
+                        lifted[(y * width + x) * 4 + 3] = 0;
+                    }
+                }
+                // Its left and right edges hold columns of opaque white squares. The stripes
+                // repeat the texture along their length, so each seam drew a checkerboard
+                // across the stripe.
+                for y in 0..height {
+                    for x in (0..width * 3 / 32).chain(width * 59 / 64..width) {
                         lifted[(y * width + x) * 4 + 3] = 0;
                     }
                 }
@@ -167,12 +179,54 @@ pub fn textures(args: &[String]) -> Result<()> {
             write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
             total_raw += raw.len();
         }
+        if wii_name == "mii_balloon" {
+            // ShapeUVAnim advances V. Transpose the artwork so it travels around the balloon.
+            let mut pixels = vec![0; img.rgba.len()];
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    let src = (y * img.width + x) * 4;
+                    let dst = (x * img.height + y) * 4;
+                    pixels[dst..dst + 4].copy_from_slice(&img.rgba[src..src + 4]);
+                }
+            }
+            let name = switch_tex_name(wii_name, "Spin");
+            let raw = bntx_writer::build_format(&name, img.height, img.width, &pixels, true, channels, format);
+            write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
+            total_raw += raw.len();
+        }
         if let Some(&(_, whole)) = METAL_TEXTURES.iter().find(|(n, _)| n == wii_name) {
             let (rgba, w, h) = metal_mix(&img.rgba, img.width, img.height, whole);
             let name = switch_tex_name(wii_name, "Mix");
             let raw = bntx_writer::build_with_channels(&name, w, h, &rgba, false, [2, 3, 1, 1]);
             write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
             total_raw += raw.len();
+        }
+        if wii_name == GLASS_TEX {
+            // The Wii glass texture is a painted sky standing in for reflections; the glass is an
+            // even teal tint instead.
+            let xlu: Vec<u8> = img.rgba.chunks_exact(4).flat_map(|_| GLASS_TINT).collect();
+            let name = switch_tex_name(wii_name, "Xlu");
+            let raw = bntx_writer::build_format(&name, img.width, img.height, &xlu, true, [2, 3, 4, 5], bntx_writer::Format::Rgba8);
+            write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
+            total_raw += raw.len();
+        }
+        if wii_name == SHAFT_TEX {
+            // The skylight shafts take an even warm white at full alpha. Mt_Sun cuts by texture
+            // alpha, so the Wii fade in alpha would leave only a hard band under the ceiling;
+            // the fade comes from each band's opacity and glow instead (`shaft_bands`).
+            let xlu: Vec<u8> = img.rgba.chunks_exact(4).flat_map(|_| [SHAFT_TINT[0], SHAFT_TINT[1], SHAFT_TINT[2], 255]).collect();
+            let name = switch_tex_name(wii_name, "Xlu");
+            let raw = bntx_writer::build_format(&name, img.width, img.height, &xlu, true, [2, 3, 4, 5], bntx_writer::Format::Rgba8);
+            write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
+            total_raw += raw.len();
+            for b in 0..SHAFT_BANDS {
+                let glow = shaft_profile((b as f64 + 0.5) / SHAFT_BANDS as f64) * SHAFT_GLOW;
+                let px = [0, 1, 2].map(|c| (SHAFT_TINT[c] as f64 * glow).round() as u8);
+                let name = switch_tex_name(wii_name, &format!("Glow{b}"));
+                let raw = bntx_writer::build_with_channels(&name, 16, 16, &[px[0], px[1], px[2], 255].repeat(16 * 16), true, [2, 3, 4, 1]);
+                write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
+                total_raw += raw.len();
+            }
         }
         if *has_alpha {
             // Shipped cutout masks (`*_Msk.bntx.zs`) replicate R across R/G/B/A (`[2, 2, 2, 2]`).
@@ -217,12 +271,23 @@ pub fn textures(args: &[String]) -> Result<()> {
         total_raw += raw.len();
     }
 
+    // The texture of the signs `model` stands at the escalators.
+    total_raw += sign::write_textures(&tex_dir)?;
+
     // Unoccluded ambient occlusion for donors that take a per-model `_occ0` map instead of bake
     // lighting; shipped `_Occ` maps replicate red across all channels like masks.
     let white_occ = switch_tex_name("White", "Occ");
     let raw_occ = bntx_writer::build_with_channels(&white_occ, 16, 16, &[255u8; 16 * 16 * 4], false, [2, 2, 2, 2]);
     write_maybe_zs(&tex_dir.join(format!("{white_occ}.bntx.zs")), &raw_occ)?;
     total_raw += raw_occ.len();
+    // The Wii lightmap, which the open-air floors it covers take as their occlusion map. It holds
+    // the shadows painted across the parking lot, where the albedo is a nearly even strip.
+    if let Some((occ, w, h)) = &lightmap {
+        let name = switch_tex_name(LIGHTMAP_TEX, "Occ");
+        let raw = bntx_writer::build_format(&name, *w, *h, occ, false, [2, 2, 2, 2], mask_format);
+        write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
+        total_raw += raw.len();
+    }
     // No emission, for donors whose materials have an emission sampler.
     let black_emm = switch_tex_name("Black", "Emm");
     let raw_black = bntx_writer::build_with_channels(&black_emm, 16, 16, &[0u8, 0, 0, 255].repeat(16 * 16), true, [2, 3, 4, 1]);
@@ -249,6 +314,10 @@ const MODEL_USAGE: &str = "usage: prop-actor model COURSE.brres OUT.bfres.zs FIL
 /// CmnObj_SignBoardWarioStadium000, has both and lights them without bake textures: its
 /// materials take an ambient occlusion map (`_occ0`, white here) where bake-lit donors sample
 /// `CmnTex_Replace_*` lightmaps that a new actor doesn't have.
+///
+/// Textures a Wii SRT0 animation scrolls along V at close to `UV_SCROLL_PER_FRAME` copy a
+/// scrolling donor instead: `--scroll-material` when opaque, `--scroll-cutout-material` when cut
+/// out.
 /// A donor's model file; some objects ship only part variants (MissionGate has `_G`, `_M`, `_S`).
 fn donor_file(romfs: &Path, name: &str) -> PathBuf {
     let dir = romfs.join("Model");
@@ -278,14 +347,16 @@ pub fn model(args: &[String]) -> Result<()> {
     let mut donor_model = "CmnObj_SignBoardWarioStadium000".to_string();
     let mut material = "Mt_CmnTex_Stage_WarioStadium_A_WallContainerParts".to_string();
     let mut cutout = "Mt_CmnTex_Stage_WarioStadium_A_LargeSignboard".to_string();
-    // Mt_Sun and the sky materials take their alpha from elsewhere; this one reads the albedo's.
-    let mut glow_donor = "CmnObj_RainbowEffectPipe000".to_string();
-    let mut glow = "Mt_Rainbow".to_string();
-    let mut glass_donor = "CmnObj_MobshipDriveThru000".to_string();
-    let mut glass = "Mt_Glass".to_string();
+    // The only translucent material whose copies have drawn in this model.
+    let mut glass_donor = "CmnObj_Sun000".to_string();
+    let mut glass = "Mt_Sun".to_string();
     let mut scroll_donor = "CmnObj_ElevatorDonkeyKong000".to_string();
     // Scrolls UV0, emits nothing, and takes exactly this model's vertex attributes.
     let mut scroll = "Mt_CmnTex_Stage_DonkeyKong_Wire_00".to_string();
+    // Scrolls UV0 too and cuts out by the albedo's alpha, for the Wii's translucent scrolling
+    // textures, such as the fountains' falling water.
+    let mut scroll_cutout_donor = "CmnObj_MissionGate003".to_string();
+    let mut scroll_cutout = "Mt_GoalNeon_Cutout".to_string();
     let mut pos = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -308,12 +379,12 @@ pub fn model(args: &[String]) -> Result<()> {
             "--donor" => donor_model = v,
             "--material" => material = v,
             "--cutout-material" => cutout = v,
-            "--glow-donor" => glow_donor = v,
-            "--glow-material" => glow = v,
             "--glass-donor" => glass_donor = v,
             "--glass-material" => glass = v,
             "--scroll-donor" => scroll_donor = v,
             "--scroll-material" => scroll = v,
+            "--scroll-cutout-donor" => scroll_cutout_donor = v,
+            "--scroll-cutout-material" => scroll_cutout = v,
             _ => return Err(format!("unknown option {a}\n{MODEL_USAGE}").into()),
         }
     }
@@ -326,25 +397,14 @@ pub fn model(args: &[String]) -> Result<()> {
 
     let donor_path = romfs.join("Model").join(format!("{donor_model}.{donor_model}_A.bfres.zs"));
     let mut donor = Donor::load(&donor_path)?;
-    let glow_path = donor_file(&romfs, &glow_donor);
-    let glow_model = Donor::load(&glow_path)?;
-    if !glow_model.materials.contains_key(&glow) {
-        return Err(format!("{} has no material {glow}", glow_path.display()).into());
-    }
-    donor.extra.push(glow_model);
-    if glow == "Mt_Rainbow" {
-        // The rainbow pipe fades in by animating this opacity scale up from 0; held at 1, the
-        // material blends by its albedo's alpha.
-        donor.params.insert(glow.clone(), vec![(RAINBOW_OPACITY_PARAM, 1.0)]);
-    }
     let glass_path = donor_file(&romfs, &glass_donor);
     let glass_model = Donor::load(&glass_path)?;
     if !glass_model.materials.contains_key(&glass) {
         return Err(format!("{} has no material {glass}", glass_path.display()).into());
     }
     donor.extra.push(glass_model);
-    if glass == "Mt_Glass" {
-        donor.params.insert(glass.clone(), vec![(GLASS_OPACITY_PARAM, GLASS_OPACITY)]);
+    if glass == "Mt_Sun" {
+        donor.params.insert(glass.clone(), vec![(SUN_OPACITY_PARAM, GLASS_OPACITY)]);
     }
     let scroll_path = donor_file(&romfs, &scroll_donor);
     let scroll_model = Donor::load(&scroll_path)?;
@@ -352,6 +412,12 @@ pub fn model(args: &[String]) -> Result<()> {
         return Err(format!("{} has no material {scroll}", scroll_path.display()).into());
     }
     donor.extra.push(scroll_model);
+    let scroll_cutout_path = donor_file(&romfs, &scroll_cutout_donor);
+    let scroll_cutout_model = Donor::load(&scroll_cutout_path)?;
+    if !scroll_cutout_model.materials.contains_key(&scroll_cutout) {
+        return Err(format!("{} has no material {scroll_cutout}", scroll_cutout_path.display()).into());
+    }
+    donor.extra.push(scroll_cutout_model);
     for name in [&material, &cutout] {
         if !donor.materials.contains_key(name) {
             let have: Vec<_> = donor.materials.keys().collect();
@@ -393,6 +459,7 @@ pub fn model(args: &[String]) -> Result<()> {
     // floor they stand on once every floor is known.
     let mut floor_tris: Vec<(String, String, [[f64; 3]; 3], [[f64; 2]; 3])> = vec![];
     let mut dash_tris: Vec<[[f64; 3]; 3]> = vec![];
+    let mut shaft_materials: Vec<(String, f32)> = vec![];
     for m in &course.models {
         for (k, d) in m.draws.iter().enumerate() {
             let obj = m.objects.get(d.obj_id as usize).ok_or_else(|| format!("{}: no object {}", m.name, d.obj_id))?;
@@ -400,33 +467,49 @@ pub fn model(args: &[String]) -> Result<()> {
             if obj.indices.is_empty() {
                 continue;
             }
-            // The Wii skylight shafts (`spot_m`) blend by their texture's alpha, so they copy
-            // `--glow-material`, which is translucent, takes its alpha from the albedo and glows
-            // with the same texture.
+            // The Wii skylight shafts (`spot_m`) blend additively: upright curtains whose texture
+            // fades out in alpha from the ceiling down. They copy the glass material, which is
+            // the translucent one that draws here. It cuts by texture alpha and takes one opacity
+            // per material, so each curtain is cut into bands down its height, each with its own
+            // opacity and glow, which fade as the Wii texture does.
             if mat.name == "spot_m" {
                 let Some(t) = mat.textures.first() else { continue };
-                let alb = switch_tex_name(t, "Alb");
-                let mut indices = obj.indices.clone();
-                let mut positions: Vec<[f64; 3]> = obj.positions.iter().map(|&p| place(p)).collect();
-                let mut normals: Vec<[f64; 3]> = obj.normals.iter().map(|&n| turn(n)).collect();
-                let mut uvs = obj.uvs.clone();
-                let base = positions.len() as u32;
-                for tri in obj.indices.chunks_exact(3) {
-                    indices.extend([base + tri[0], base + tri[2], base + tri[1]]);
+                let alb = if t == SHAFT_TEX { switch_tex_name(t, "Xlu") } else { switch_tex_name(t, "Alb") };
+                let corners: Vec<[ShaftCorner; 3]> = obj
+                    .indices
+                    .chunks_exact(3)
+                    .map(|tri| [0, 1, 2].map(|j| { let i = tri[j] as usize; ShaftCorner { p: place(obj.positions[i]), n: turn(obj.normals[i]), uv: obj.uvs[i] } }))
+                    .collect();
+                for (b, band) in shaft_bands(&corners).into_iter().enumerate() {
+                    if band.is_empty() {
+                        continue;
+                    }
+                    let (mut positions, mut normals, mut uvs, mut indices) = (vec![], vec![], vec![], vec![]);
+                    for (front, tri) in [true, false].into_iter().flat_map(|f| band.iter().map(move |t| (f, t))) {
+                        let base = positions.len() as u32;
+                        for c in tri {
+                            positions.push(c.p);
+                            normals.push(if front { c.n } else { c.n.map(|x| -x) });
+                            uvs.push(c.uv);
+                        }
+                        indices.extend(if front { [base, base + 1, base + 2] } else { [base, base + 2, base + 1] });
+                    }
+                    let material = format!("{}_{k}_b{b}", mat.name);
+                    let opacity = (SHAFT_OPACITY as f64 * shaft_profile((b as f64 + 0.5) / SHAFT_BANDS as f64)) as f32;
+                    shaft_materials.push((material.clone(), opacity));
+                    let glow = if t == SHAFT_TEX { switch_tex_name(t, &format!("Glow{b}")) } else { alb.clone() };
+                    parts.push(Part {
+                        name: format!("{}_{k}_{}_b{b}", m.name, obj.name),
+                        material,
+                        donor_material: glass.clone(),
+                        textures: BTreeMap::from([("_a0".to_string(), alb.clone()), ("_e0".to_string(), glow)]),
+                        positions,
+                        normals,
+                        uvs,
+                        uv1: vec![],
+                        indices,
+                    });
                 }
-                positions.extend_from_within(..);
-                normals.extend(obj.normals.iter().map(|&n| turn([-n[0], -n[1], -n[2]])));
-                uvs.extend_from_within(..);
-                parts.push(Part {
-                    name: format!("{}_{k}_{}", m.name, obj.name),
-                    material: format!("{}_{k}", mat.name),
-                    donor_material: glow.clone(),
-                    textures: BTreeMap::from([("_a0".to_string(), alb.clone()), ("_e0".to_string(), alb)]),
-                    positions,
-                    normals,
-                    uvs,
-                    indices,
-                });
                 continue;
             }
             // Some Wii materials pair a whole-course shadowmap (`sh_shadow`, ~[0..1] UVs) with a
@@ -435,6 +518,10 @@ pub fn model(args: &[String]) -> Result<()> {
             let layers: Vec<&str> = mat.textures.iter().map(String::as_str).collect();
             let has_shadow = layers.iter().any(|n| n.contains("shadow"));
             let tex = layers.iter().find(|n| !n.contains("shadow")).or(layers.first()).copied();
+            // The upright painted skies stand behind the mall's upper-floor windows and give them
+            // their solid backing. They draw in the glass texture, so the windows read as tinted
+            // glass and not as a wall of painted clouds.
+            let tex = if mat.name == "keshiki_m" { Some(GLASS_TEX) } else { tex };
             let has_alpha = tex
                 .and_then(|t| course.textures.get(t))
                 .is_some_and(|t| t.has_alpha);
@@ -468,6 +555,9 @@ pub fn model(args: &[String]) -> Result<()> {
             // With a `sh_shadow` lightmap, one UV set carries the whole-course lightmap (about one
             // unit across) and the other the tiled albedo, which spans more.
             let mut uvs = if has_shadow && obj.has_uv1 && uv_span(&obj.uv1) > uv_span(&obj.uvs) { obj.uv1.clone() } else { obj.uvs.clone() };
+            // The lightmap's own UV set, for the open-air faces that take it as their occlusion map.
+            let mut lightmap_uvs = (layers.contains(&LIGHTMAP_TEX) && obj.has_uv1 && tex.is_some_and(|t| t != LIGHTMAP_TEX))
+                .then(|| if uv_span(&obj.uv1) > uv_span(&obj.uvs) { obj.uvs.clone() } else { obj.uv1.clone() });
             if let Some(axes) = tex.and_then(|t| course_mirrored.get(t)) {
                 for uv in &mut uvs {
                     for k in 0..2 {
@@ -522,16 +612,22 @@ pub fn model(args: &[String]) -> Result<()> {
                     is_clear_glass(&mat.name, v) || is_painted_sky(&mat.name, v)
                 });
                 if !sky.is_empty() {
-                    let tris: Vec<u32> = sky.concat();
+                    let mut tris: Vec<u32> = sky.concat();
+                    if mat.double_sided {
+                        for tri in &sky {
+                            tris.extend([tri[0], tri[2], tri[1]]);
+                        }
+                    }
                     let (positions, normals, uvs, indices) = subset(&positions, &normals, &uvs, &tris);
                     parts.push(Part {
                         name: format!("{}_{k}_{}_clear", m.name, obj.name),
                         material: format!("{}_{k}_clear", mat.name),
                         donor_material: glass.clone(),
-                        textures: BTreeMap::new(),
+                        textures: BTreeMap::from([("_a0".to_string(), switch_tex_name(GLASS_TEX, "Xlu"))]),
                         positions,
                         normals,
                         uvs,
+                        uv1: vec![],
                         indices,
                     });
                 }
@@ -546,7 +642,10 @@ pub fn model(args: &[String]) -> Result<()> {
                 for tri in indices.chunks_exact(3) {
                     let [a, b, c] = [0, 1, 2].map(|k| positions[tri[k] as usize]);
                     let n = face_normal(a, b, c);
-                    if n[1] >= 0.3 {
+                    // A floor with another floor well below it is that floor's ceiling, and needs its
+                    // underside too.
+                    let centre = [0, 1, 2].map(|k| (a[k] + b[k] + c[k]) / 3.0);
+                    if n[1] >= 0.3 && !mat.double_sided && !light.has_floor_below(centre) {
                         continue;
                     }
                     for k in [0, 2, 1] {
@@ -557,6 +656,9 @@ pub fn model(args: &[String]) -> Result<()> {
                         let vn = normals[i];
                         normals.push([-vn[0], -vn[1], -vn[2]]);
                         uvs.push(uvs[i]);
+                        if let Some(lm) = &mut lightmap_uvs {
+                            lm.push(lm[i]);
+                        }
                     }
                 }
                 indices.extend(back_ix);
@@ -584,18 +686,45 @@ pub fn model(args: &[String]) -> Result<()> {
                 continue;
             }
             if let (Some(t), false) = (tex, is_cutout) {
+                // A dash pad's surround takes a floor's texture mapping beyond that floor's own
+                // outline, which only works for a texture laid square. Atlas strips, such as the
+                // gold pad frames in `sh_decoration2`, stretch one row of texels into streaks.
+                let mirror = course_mirrored.get(t).copied().unwrap_or([false; 2]);
+                let size = course.textures.get(t).map_or([1.0; 2], |x| [0, 1].map(|k| [x.width, x.height][k] as f64 * if mirror[k] { 2.0 } else { 1.0 }));
                 for tri in indices.chunks_exact(3) {
                     let c = [0, 1, 2].map(|k| positions[tri[k] as usize]);
-                    if face_normal(c[0], c[1], c[2])[1] > 0.9 {
-                        floor_tris.push((t.to_string(), mix_tex.clone(), c, [0, 1, 2].map(|k| uvs[tri[k] as usize])));
+                    let uv = [0, 1, 2].map(|k| uvs[tri[k] as usize]);
+                    if face_normal(c[0], c[1], c[2])[1] > 0.9 && texel_squareness(c, uv, size) >= MIN_FLOOR_SQUARENESS {
+                        floor_tris.push((t.to_string(), mix_tex.clone(), c, uv));
                     }
                 }
             }
+            // A Wii SRT0 animation scrolls some textures. The model has one UV scroll for every
+            // material copied from a scrolling donor (`UV_SCROLL_PER_FRAME`), so a texture that
+            // scrolls close to it takes it, and the rest stay still. A cutout only scrolls when it
+            // is translucent on the Wii, as only those keep their alpha in the albedo, which the
+            // cutout scroll donor cuts by.
+            let scroll_speed = tex.and_then(|t| {
+                let layer = layers.iter().position(|n| *n == t)?;
+                let speed = course.scrolls.get(&mat.name)?.get(&layer)?;
+                let mirror = course_mirrored.get(t).copied().unwrap_or([false; 2]);
+                Some([0, 1].map(|k| speed[k] * if mirror[k] { 0.5 } else { 1.0 }))
+            });
+            let scrolls = scroll_speed.is_some_and(takes_uv_scroll) && (!is_cutout || d.xlu);
+            if let (Some(speed), false) = (scroll_speed, scrolls) {
+                eprintln!("model: {} stays still; the Wii scrolls it {speed:.5?} a frame, and the model's one scroll is {UV_SCROLL_PER_FRAME} along V", mat.name);
+            }
+            let donor_material = match (scrolls, is_cutout) {
+                (true, true) => scroll_cutout.clone(),
+                (true, false) => scroll.clone(),
+                (false, true) => cutout.clone(),
+                (false, false) => material.clone(),
+            };
             // Split by how the face is lit, each share with its own albedo.
             let mut shares: [Vec<u32>; 4] = Default::default();
             for tri in indices.chunks_exact(3) {
-                let c = [0, 1, 2].map(|a| tri.iter().map(|&i| positions[i as usize][a]).sum::<f64>() / 3.0);
-                shares[light.class(c) as usize].extend_from_slice(tri);
+                let v = [0, 1, 2].map(|k| positions[tri[k] as usize]);
+                shares[face_class(&light, v) as usize].extend_from_slice(tri);
             }
             for (class, tris) in shares.iter().enumerate() {
                 if tris.is_empty() {
@@ -605,16 +734,22 @@ pub fn model(args: &[String]) -> Result<()> {
                 if let (1..=3, Some(t)) = (class, tex) {
                     textures.insert("_a0".to_string(), switch_tex_name(t, ["", "AlbWarm", "AlbHalo", "AlbLit"][class]));
                 }
+                let mut uv1 = vec![];
+                if let (0, Some(lm)) = (class, &lightmap_uvs) {
+                    textures.insert("_occ0".to_string(), switch_tex_name(LIGHTMAP_TEX, "Occ"));
+                    uv1 = subset_values(lm, tris);
+                }
                 let (positions, normals, uvs, indices) = subset(&positions, &normals, &uvs, tris);
                 let suffix = ["_out", "", "_halo", "_lit"][class];
                 parts.push(Part {
                     name: format!("{}_{k}_{}{suffix}", m.name, obj.name),
                     material: format!("{}_{k}{suffix}", mat.name),
-                    donor_material: if is_cutout { cutout.clone() } else { material.clone() },
+                    donor_material: donor_material.clone(),
                     textures,
                     positions,
                     normals,
                     uvs,
+                    uv1,
                     indices,
                 });
             }
@@ -632,7 +767,7 @@ pub fn model(args: &[String]) -> Result<()> {
             textures.insert("_n0".to_string(), flat_nrm.clone());
             textures.insert("mix0".to_string(), mix.clone());
             textures.insert("_a0".to_string(), switch_tex_name(tex, ["Alb", "AlbWarm", "AlbHalo", "AlbLit"][class as usize]));
-            Part { name: name.clone(), material: name, donor_material: material.clone(), textures, positions: vec![], normals: vec![], uvs: vec![], indices: vec![] }
+            Part { name: name.clone(), material: name, donor_material: material.clone(), textures, positions: vec![], normals: vec![], uvs: vec![], uv1: vec![], indices: vec![] }
         });
         let n = face_normal(tri[0], tri[1], tri[2]);
         let base = part.positions.len() as u32;
@@ -663,6 +798,7 @@ pub fn model(args: &[String]) -> Result<()> {
             donor_material: material.clone(),
             textures,
             normals: vec![turn([0.0, 1.0, 0.0]); positions.len()],
+            uv1: vec![],
             indices: (0..positions.len() as u32).collect(),
             positions,
             uvs,
@@ -738,6 +874,7 @@ pub fn model(args: &[String]) -> Result<()> {
                             positions: corners.iter().map(|&i| xform_p(positions[i as usize])).collect(),
                             normals: corners.iter().map(|&i| xform_n(normals[i as usize])).collect(),
                             uvs: corners.iter().map(|&i| { let [u, v] = uvs[i as usize]; [u, tread_v(v)] }).collect(),
+                            uv1: vec![],
                             indices: (0..corners.len() as u32).collect(),
                         });
                         parts.push(Part {
@@ -748,6 +885,7 @@ pub fn model(args: &[String]) -> Result<()> {
                             positions: positions.iter().map(|&p| xform_p(p)).collect(),
                             normals: normals.iter().map(|&n| xform_n(n)).collect(),
                             uvs,
+                            uv1: vec![],
                             indices: risers.concat(),
                         });
                     }
@@ -756,6 +894,15 @@ pub fn model(args: &[String]) -> Result<()> {
             }
         }
     }
+    // An "ESCALATORS OUT OF SERVICE" sign at the foot of each escalator, since the steps stand
+    // still. The signs are actors that karts knock over, so their model is a file of its own.
+    let mut sign_part = match (&escalator_path, &parsed_kmp) {
+        (Some(_), Some(k)) if !sign::spots(k).is_empty() => {
+            let base = BTreeMap::from([("_n0".to_string(), flat_nrm.clone()), ("mix0".to_string(), matte_mix.clone())]);
+            Some(sign::actor_part(&romfs, &cutout, base)?)
+        }
+        _ => None,
+    };
     // Scenery the Wii places as objects: each `--prop ID=FILE.brres:MODEL[,MODEL...]` puts the
     // model at every GOBJ with that id, cycling through the models listed, lit like the course
     // around it. They stand still and have no collision; the balloon (`0x0160`) spins on the Wii.
@@ -813,15 +960,23 @@ pub fn model(args: &[String]) -> Result<()> {
                             }
                         }
                     }
+                    let spins = *id == 0x0160 && t == "mii_balloon";
+                    if spins {
+                        textures.insert("_a0".into(), switch_tex_name(t, "Spin"));
+                        for uv in &mut uvs {
+                            uv.swap(0, 1);
+                        }
+                    }
                     let key = format!("prop_{id:04x}_{dk}_{}{}", mat.name, ["_out", "", "_halo", "_lit"][class as usize]);
                     let part = merged.entry(key.clone()).or_insert_with(|| Part {
                         name: key.clone(),
                         material: key,
-                        donor_material: if has_alpha { cutout.clone() } else { material.clone() },
+                        donor_material: if spins { scroll.clone() } else if has_alpha { cutout.clone() } else { material.clone() },
                         textures,
                         positions: vec![],
                         normals: vec![],
                         uvs: vec![],
+                        uv1: vec![],
                         indices: vec![],
                     });
                     let base = part.positions.len() as u32;
@@ -877,6 +1032,7 @@ pub fn model(args: &[String]) -> Result<()> {
                     positions,
                     normals: obj.normals.iter().map(|&n| turn(n)).collect(),
                     uvs: obj.uvs.clone(),
+                    uv1: vec![],
                     indices: obj.indices.clone(),
                 });
             }
@@ -884,7 +1040,7 @@ pub fn model(args: &[String]) -> Result<()> {
     }
     let white_occ = switch_tex_name("White", "Occ");
     let black_emm = switch_tex_name("Black", "Emm");
-    for p in &mut parts {
+    for p in parts.iter_mut().chain(sign_part.iter_mut()) {
         // Parts fill every sampler the main donor's materials have; materials copied from the
         // other donors take the ones they have, and emit nothing.
         let samplers = donor.samplers(&p.donor_material);
@@ -895,8 +1051,25 @@ pub fn model(args: &[String]) -> Result<()> {
             }
         }
     }
+    if glass == "Mt_Sun" {
+        for (m, opacity) in shaft_materials {
+            donor.params.insert(m, vec![(SUN_OPACITY_PARAM, opacity)]);
+        }
+    }
     let raw = bfres_writer::build(file_name, model_name, &parts, &donor)?;
     write_maybe_zs(Path::new(out), &raw)?;
+    // The build registers the sign actor only when its model is here, so clear an old one.
+    let sign_path = Path::new(out).with_file_name(sign::model_file());
+    match &sign_part {
+        Some(p) => {
+            let (file, model) = (format!("CmnObj_{}", sign::PART), format!("CmnObj_{}_A", sign::PART));
+            let sign_raw = bfres_writer::build(&file, &model, std::slice::from_ref(p), &donor)?;
+            write_maybe_zs(&sign_path, &sign_raw)?;
+            println!("wrote {}: {} vertices, {} bytes before zstd", sign_path.display(), p.positions.len(), sign_raw.len());
+        }
+        None if sign_path.is_file() => fs::remove_file(&sign_path)?,
+        None => {}
+    }
     let verts: usize = parts.iter().map(|p| p.positions.len()).sum();
     let tris = |suffix: &str| parts.iter().filter(|p| p.material.ends_with(suffix)).map(|p| p.indices.len() / 3).sum::<usize>();
     println!(
@@ -968,7 +1141,22 @@ pub fn collision(args: &[String]) -> Result<()> {
     let mut start_floor_y: Option<f64> = None;
     let mut item_walls: Vec<CollisionTri> = vec![];
     let fountains: Vec<_> = parsed_kmp.iter().flat_map(|k| k.rows("GOBJ")).filter(|r| r["id"][0] == 11.0).map(|r| kmp::vec3(r, "pos")).collect();
-    for t in &kcl_tris {
+    let palms: Vec<_> = parsed_kmp.iter().flat_map(|k| k.rows("GOBJ")).filter(|r| r["id"][0] as u16 == PALM_GOBJ).map(|r| kmp::vec3(r, "pos")).collect();
+    let route = parsed_kmp.as_ref().map_or_else(Vec::new, enemy_route_samples);
+    let rescue = rescue_floors(&kcl_tris, &palms, &route);
+    let (mut n_rescue, mut n_open) = (0usize, 0usize);
+    for (i, t) in kcl_tris.iter().enumerate() {
+        if rescue.contains(&i) {
+            tris.push(CollisionTri { v: [place(t.v[0]), place(t.v[1]), place(t.v[2])], tag: 6 });
+            n_rescue += 1;
+            continue;
+        }
+        // With Lakitu waiting on the ground behind it, an invisible wall only stops tricks and
+        // shortcuts.
+        if t.flag & 0x1f == 0x0d && fences_rescue(t, &kcl_tris, &rescue) {
+            n_open += 1;
+            continue;
+        }
         let basin = t.flag == 0x0042 && fountains.iter().any(|p| t.v.iter().all(|v|
             (v[0] - p[0]).hypot(v[2] - p[2]) * SCALE[0] < 15.0 && (v[1] - p[1]).abs() * SCALE[1] < 4.0
         ));
@@ -1062,15 +1250,187 @@ pub fn collision(args: &[String]) -> Result<()> {
             }
         }
     }
+    // Palm trunks bounce a kart that jumps into them with a trick, like the mall's poles. The Wii
+    // gives them no collision.
+    let mut n_palms = 0usize;
+    for row in parsed_kmp.iter().flat_map(|k| k.rows("GOBJ")).filter(|r| r["id"][0] as u16 == PALM_GOBJ) {
+        let (base, scale) = (kmp::vec3(row, "pos"), kmp::vec3(row, "scale"));
+        let ring = |y: f64| -> Vec<[f64; 3]> {
+            (0..8)
+                .map(|k| {
+                    let a = k as f64 * std::f64::consts::TAU / 8.0;
+                    let r = PALM_TRUNK[0] * scale[0].max(scale[2]);
+                    place([base[0] + r * a.cos(), base[1] + y * scale[1], base[2] + r * a.sin()])
+                })
+                .collect()
+        };
+        let (lo, hi) = (ring(0.0), ring(PALM_TRUNK[1]));
+        for k in 0..8 {
+            let j = (k + 1) % 8;
+            // Both windings, so the trunk is solid whichever way a face points.
+            for v in [[lo[k], hi[k], lo[j]], [lo[j], hi[k], hi[j]], [lo[k], lo[j], hi[k]], [lo[j], hi[j], hi[k]]] {
+                tris.push(CollisionTri { v, tag: 4 });
+            }
+        }
+        n_palms += 1;
+    }
     let donor_raw = read_file(&donor_path)?;
     let raw = phive_writer::build_bphsh(&donor_raw, &tris)?;
     write_maybe_zs(Path::new(out), &raw)?;
     println!(
-        "wrote {out}: {} tris (road={n_road} offroad={n_off} wall={n_wall} boost={n_boost} pole={n_pole} in {n_pillars} pillars, esc={n_esc} ground={n_ground} skipped={n_skip}), {} bytes before zstd, start floor y={start_floor_y:?}",
+        "wrote {out}: {} tris (road={n_road} offroad={n_off} wall={n_wall} boost={n_boost} pole={n_pole} in {n_pillars} pillars, esc={n_esc} ground={n_ground} palms={n_palms} rescue={n_rescue} opened walls={n_open} skipped={n_skip}), {} bytes before zstd, start floor y={start_floor_y:?}",
         tris.len(),
         raw.len()
     );
     Ok(())
+}
+
+/// The upward-facing share of a triangle's normal, from -1 (ceiling) to 1 (floor).
+fn facing_up(v: &[[f64; 3]; 3]) -> f64 {
+    let (e1, e2) = ([0, 1, 2].map(|k| v[1][k] - v[0][k]), [0, 1, 2].map(|k| v[2][k] - v[0][k]));
+    let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    n[1] / (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12)
+}
+
+/// Height of triangle `t` above (x, z), if (x, z) is inside it in plan.
+fn height_at(t: &kcl::Triangle, x: f64, z: f64) -> Option<f64> {
+    kcl::floor_at_any(std::slice::from_ref(t), x, z)
+}
+
+/// Out-of-bounds ground, as indices into `tris`, where Lakitu picks up a kart that lands. There
+/// are two kinds:
+/// - floors under a Wii fall boundary (type 0x10). On the Wii a kart that drops through that plane
+///   is rescued; here it can fall to the floor below and is rescued there.
+/// - item-road beds (type 0x09) that a palm stands in and that are raised 20-300 units above the
+///   ground around them: the grass in the planters. The Wii uses item road for many surfaces
+///   karts don't drive on, such as shelves, ledges and escalator thresholds, so a bed qualifies
+///   only with a palm in it.
+///
+/// A face the enemy route passes over (any of `route`, within `ROUTE_RESCUE_CLEARANCE` in height)
+/// is never rescue ground.
+fn rescue_floors(tris: &[kcl::Triangle], palms: &[[f64; 3]], route: &[[f64; 3]]) -> std::collections::HashSet<usize> {
+    let fall: Vec<kcl::Triangle> = tris.iter().filter(|t| t.flag & 0x1f == 0x10).copied().collect();
+    let centre = |t: &kcl::Triangle| [0, 1, 2].map(|a| (t.v[0][a] + t.v[1][a] + t.v[2][a]) / 3.0);
+    let is_floor = |t: &kcl::Triangle| facing_up(&t.v) > 0.7;
+    let mut out: std::collections::HashSet<usize> = tris
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.flag & 0x1f != 0x10 && is_floor(t) && kcl::classify(t.flag).is_some())
+        .filter(|(_, t)| {
+            let c = centre(t);
+            kcl::floor_at_any(&fall, c[0], c[2]).is_some_and(|y| y > c[1] + 1.0)
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    // Item-road floor patches, joined where faces share a corner.
+    let beds: Vec<usize> = (0..tris.len()).filter(|&i| tris[i].flag & 0x1f == 0x09 && is_floor(&tris[i])).collect();
+    let mut parent: Vec<usize> = (0..beds.len()).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut corners: std::collections::HashMap<[i64; 3], usize> = Default::default();
+    for (k, &i) in beds.iter().enumerate() {
+        for v in tris[i].v {
+            let key = v.map(|x| (x * 0.5).round() as i64);
+            match corners.get(&key) {
+                Some(&j) => {
+                    let (a, b) = (root(&mut parent, k), root(&mut parent, j));
+                    parent[a] = b;
+                }
+                None => {
+                    corners.insert(key, k);
+                }
+            }
+        }
+    }
+    let mut patches: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for k in 0..beds.len() {
+        let r = root(&mut parent, k);
+        patches.entry(r).or_default().push(beds[k]);
+    }
+    for patch in patches.values() {
+        let has_palm = palms.iter().any(|p| patch.iter().any(|&i| height_at(&tris[i], p[0], p[2]).is_some()));
+        // The highest other floor under each face's centre, within 300 units.
+        let raised = patch
+            .iter()
+            .filter(|&&i| {
+                let c = centre(&tris[i]);
+                let below = tris
+                    .iter()
+                    .filter(|u| u.flag & 0x1f != 0x09 && is_floor(u) && kcl::classify(u.flag).is_some())
+                    .filter_map(|u| height_at(u, c[0], c[2]))
+                    .filter(|&y| y < c[1] - 1.0)
+                    .fold(None, |m: Option<f64>, y| Some(m.map_or(y, |m| m.max(y))));
+                below.is_some_and(|y| (20.0..=300.0).contains(&(c[1] - y)))
+            })
+            .count();
+        if has_palm && raised * 2 > patch.len() {
+            out.extend(patch.iter().copied());
+        }
+    }
+    out.retain(|&i| !route.iter().any(|p| height_at(&tris[i], p[0], p[2]).is_some_and(|y| (y - p[1]).abs() <= ROUTE_RESCUE_CLEARANCE)));
+    out
+}
+
+/// How far above or below the enemy route a floor it passes over still counts as the route's
+/// floor, in Wii units.
+const ROUTE_RESCUE_CLEARANCE: f64 = 600.0;
+
+/// Points every 200 Wii units along the KMP enemy route (`ENPT` in `ENPH` groups, each group
+/// joined to the groups after it).
+fn enemy_route_samples(k: &kmp::Kmp) -> Vec<[f64; 3]> {
+    let pts: Vec<[f64; 3]> = k.rows("ENPT").iter().map(|r| kmp::vec3(r, "pos")).collect();
+    let groups = k.rows("ENPH");
+    let mut segs: Vec<([f64; 3], [f64; 3])> = vec![];
+    for g in groups {
+        let (s, n) = (g["start"][0] as usize, g["length"][0] as usize);
+        for i in s..(s + n).min(pts.len()).saturating_sub(1) {
+            segs.push((pts[i], pts[i + 1]));
+        }
+        let Some(&last) = pts.get(s + n - 1) else { continue };
+        for &nx in &g["next"] {
+            if let Some(&first) = groups.get(nx as usize).and_then(|h| pts.get(h["start"][0] as usize)) {
+                segs.push((last, first));
+            }
+        }
+    }
+    segs.into_iter()
+        .flat_map(|(a, b)| {
+            let steps = ((0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt() / 200.0).ceil().max(1.0) as usize;
+            (0..=steps).map(move |s| {
+                let t = s as f64 / steps as f64;
+                [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k]))
+            })
+        })
+        .collect()
+}
+
+/// Whether invisible wall `t` only fences off rescue ground: 150 units out from it on either
+/// side, the highest floor at or below its foot is rescue ground.
+fn fences_rescue(t: &kcl::Triangle, tris: &[kcl::Triangle], rescue: &std::collections::HashSet<usize>) -> bool {
+    let [a, b, c] = t.v;
+    let (e1, e2) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
+    let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[0] * e2[1] - e1[1] * e2[0]];
+    let len = n[0].hypot(n[1]);
+    if len < 1e-9 {
+        return false;
+    }
+    let mid = [(a[0] + b[0] + c[0]) / 3.0, (a[2] + b[2] + c[2]) / 3.0];
+    let foot = a[1].min(b[1]).min(c[1]) + 50.0;
+    [1.0, -1.0].iter().any(|s| {
+        let (x, z) = (mid[0] + s * 150.0 * n[0] / len, mid[1] + s * 150.0 * n[1] / len);
+        tris.iter()
+            .enumerate()
+            .filter(|(i, u)| facing_up(&u.v) > 0.7 && (rescue.contains(i) || matches!(kcl::classify(u.flag), Some(kcl::Surface::Road | kcl::Surface::OffRoad | kcl::Surface::Boost))))
+            .filter_map(|(i, u)| height_at(u, x, z).filter(|&y| y <= foot).map(|y| (i, y)))
+            .max_by(|p, q| p.1.total_cmp(&q.1))
+            .is_some_and(|(i, _)| rescue.contains(&i))
+    })
 }
 
 /// Retag free-standing pillars and poles (walls whose connected upright faces stay within a
@@ -1090,6 +1450,8 @@ pub fn pillar_groups(tris: &[CollisionTri], wanted: impl Fn(&CollisionTri) -> bo
     upright_groups(tris, wanted).into_iter().filter(|(_, [wx, wz, h])| wx.max(*wz) <= PILLAR_WIDTH && wx.min(*wz) > 0.3 && *h >= PILLAR_HEIGHT).map(|(g, _)| g).collect()
 }
 
+/// Collision faces whose corners are this close (in metres) belong to the same upright group.
+const CORNER_CELL: f64 = 0.05;
 const PILLAR_WIDTH: f64 = 14.0;
 const PILLAR_HEIGHT: f64 = 3.0;
 
@@ -1117,19 +1479,23 @@ fn upright_groups(tris: &[CollisionTri], wanted: impl Fn(&CollisionTri) -> bool)
         }
         i
     }
+    // Faces join when corners lie within a grid cell of each other. Wii collision faces don't
+    // always share exact corners, so neighbouring cells count too.
     let mut owner: BTreeMap<[i64; 3], usize> = BTreeMap::new();
     for (k, &i) in upright.iter().enumerate() {
         for v in tris[i].v {
-            let key = v.map(|x| (x * 100.0).round() as i64);
-            match owner.get(&key) {
-                Some(&o) => {
-                    let (ra, rb) = (find(&mut parent, o), find(&mut parent, k));
-                    parent[ra] = rb;
-                }
-                None => {
-                    owner.insert(key, k);
+            let key = v.map(|x| (x / CORNER_CELL).round() as i64);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(&o) = owner.get(&[key[0] + dx, key[1] + dy, key[2] + dz]) {
+                            let (ra, rb) = (find(&mut parent, o), find(&mut parent, k));
+                            parent[ra] = rb;
+                        }
+                    }
                 }
             }
+            owner.entry(key).or_insert(k);
         }
     }
     let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -1230,6 +1596,106 @@ pub fn scale(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// A Lighting with `roofs` and `skies` filed into its cells the way `Lighting::new` files them.
+    fn lighting(roofs: &[[[f64; 3]; 3]], skies: &[[[f64; 3]; 3]]) -> Lighting {
+        let file = |tris: &[[[f64; 3]; 3]]| {
+            let mut cells: std::collections::HashMap<(i64, i64), Vec<[[f64; 3]; 3]>> = Default::default();
+            let cell = |x: f64| (x / Lighting::CELL).floor() as i64;
+            for v in tris {
+                for cx in v.iter().map(|p| cell(p[0])).min().unwrap()..=v.iter().map(|p| cell(p[0])).max().unwrap() {
+                    for cz in v.iter().map(|p| cell(p[2])).min().unwrap()..=v.iter().map(|p| cell(p[2])).max().unwrap() {
+                        cells.entry((cx, cz)).or_default().push(*v);
+                    }
+                }
+            }
+            cells
+        };
+        Lighting { roofs: file(roofs), skies: file(skies), shafts: vec![] }
+    }
+
+    /// Two triangles covering x and z from `x0`/`z0` to `x1`/`z1` at height `y`.
+    fn quad(x0: f64, x1: f64, z0: f64, z1: f64, y: f64) -> [[[f64; 3]; 3]; 2] {
+        [[[x0, y, z0], [x1, y, z0], [x1, y, z1]], [[x0, y, z0], [x1, y, z1], [x0, y, z1]]]
+    }
+
+    #[test]
+    fn only_scrolls_near_the_models_one_scroll_take_it() {
+        // The fountain water: one repeat along T every 64 frames.
+        assert!(takes_uv_scroll([0.0, 1.0 / 64.0]));
+        // The pool waves and the sky drift far slower; the dash strip runs sideways.
+        assert!(!takes_uv_scroll([-0.0001, 0.0001]));
+        assert!(!takes_uv_scroll([-0.00025, 0.0]));
+        assert!(!takes_uv_scroll([0.005, 0.005]));
+        // Backwards along T, or more than twice as fast.
+        assert!(!takes_uv_scroll([0.0, -0.02]));
+        assert!(!takes_uv_scroll([0.0, 0.05]));
+    }
+
+    #[test]
+    fn lightmap_uvs_follow_the_vertices_subset_keeps() {
+        let positions: Vec<[f64; 3]> = (0..5).map(|i| [i as f64, 0.0, 0.0]).collect();
+        let normals = vec![[0.0, 1.0, 0.0]; 5];
+        let uvs: Vec<[f64; 2]> = (0..5).map(|i| [i as f64, 0.0]).collect();
+        let lightmap: Vec<[f64; 2]> = (0..5).map(|i| [0.0, i as f64 / 10.0]).collect();
+        let tris = [4, 1, 3, 3, 1, 0];
+        let (kept, _, _, _) = subset(&positions, &normals, &uvs, &tris);
+        let lm = subset_values(&lightmap, &tris);
+        assert_eq!(lm.len(), kept.len());
+        for (p, uv) in kept.iter().zip(&lm) {
+            assert_eq!(uv[1], p[0] / 10.0);
+        }
+    }
+
+    #[test]
+    fn lightmap_occlusion_leaves_the_lit_tenth_unshaded() {
+        let rgba: Vec<u8> = (0..100u32).flat_map(|i| [(i * 2) as u8, (i * 2) as u8, (i * 2) as u8, 255]).collect();
+        let occ = lightmap_occ(&rgba);
+        assert_eq!(occ.len(), rgba.len());
+        assert_eq!(&occ[90 * 4..90 * 4 + 4], &[255; 4]);
+        assert_eq!(&occ[99 * 4..99 * 4 + 4], &[255; 4]);
+        assert_eq!(occ[45 * 4], 128);
+        assert_eq!(occ[0], 0);
+    }
+
+    #[test]
+    fn glass_canopy_far_from_a_roof_is_open_air() {
+        let glass = quad(-100.0, 100.0, -100.0, 100.0, 30.0);
+        let canopy = lighting(&[], &glass);
+        assert_eq!(canopy.class([0.0, 0.0, 0.0]), 0);
+        // A skylight cut into a roof: roof from x 10 on, glass over the rest.
+        let roof = quad(10.0, 100.0, -100.0, 100.0, 30.0);
+        let skylight = lighting(&roof, &glass);
+        assert_eq!(skylight.class([4.0, 0.0, 0.0]), 3);
+        assert_eq!(skylight.class([-20.0, 0.0, 0.0]), 0);
+        assert_eq!(skylight.class([20.0, 0.0, 0.0]), 1);
+    }
+
+    #[test]
+    fn long_faces_take_the_class_of_most_of_their_area() {
+        // Roofed from x 0 on, glass over the rest: skylit from x -8 to 0, open air beyond.
+        let light = lighting(&quad(0.0, 200.0, -200.0, 200.0, 10.0), &quad(-200.0, 0.0, -200.0, 200.0, 10.0));
+        // Its centre (x -4) is skylit, but just over half its area is open air.
+        let face = [[-60.0, 0.0, -10.0], [-60.0, 0.0, 10.0], [108.0, 0.0, 0.0]];
+        assert_eq!(light.class([-4.0, 0.0, 0.0]), 3);
+        assert_eq!(face_class(&light, face), 0);
+        // A small face takes the class at its centre.
+        assert_eq!(face_class(&light, [[-5.0, 0.0, -1.0], [-5.0, 0.0, 1.0], [-2.0, 0.0, 0.0]]), 3);
+    }
+
+    #[test]
+    fn the_route_floor_is_never_rescue() {
+        // A floor at y 0 under a Wii fall plane at y 100, both 1000 units square.
+        let square = |y: f64, flag: u16| {
+            let c = [[0.0, y, 0.0], [0.0, y, 1000.0], [1000.0, y, 1000.0], [1000.0, y, 0.0]];
+            [kcl::Triangle { v: [c[0], c[1], c[2]], flag }, kcl::Triangle { v: [c[0], c[2], c[3]], flag }]
+        };
+        let tris: Vec<kcl::Triangle> = square(0.0, 0x00).into_iter().chain(square(100.0, 0x10)).collect();
+        assert_eq!(rescue_floors(&tris, &[], &[]).len(), 2);
+        // The route crosses the first floor face only; a route on a floor 2000 units up counts for neither.
+        assert_eq!(rescue_floors(&tris, &[], &[[100.0, 20.0, 800.0]]).into_iter().collect::<Vec<_>>(), [1]);
+        assert_eq!(rescue_floors(&tris, &[], &[[100.0, 2000.0, 800.0]]).len(), 2);
+    }
+
     #[test]
     fn sloped_walls_are_told_apart() {
         let vertical = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
@@ -1238,6 +1704,39 @@ mod tests {
         assert!(!is_sloped_wall(&vertical));
         assert!(is_sloped_wall(&leaning));
         assert!(!is_sloped_wall(&flat));
+    }
+
+    #[test]
+    fn shaft_profile_rises_then_fades() {
+        let peak = (0..=100).map(|i| shaft_profile(i as f64 / 100.0)).fold(0.0, f64::max);
+        assert!((peak - 1.0).abs() < 0.01);
+        assert_eq!(shaft_profile(0.0), 0.0);
+        assert!(shaft_profile(1.0) < 1e-9);
+        assert!(shaft_profile(0.3) > shaft_profile(0.6) && shaft_profile(0.6) > shaft_profile(0.9));
+    }
+
+    #[test]
+    fn shaft_bands_cover_the_curtain() {
+        // One quad 10 m tall, V 0 at the top and 1 at the foot, as two triangles.
+        let c = |x: f64, y: f64| ShaftCorner { p: [x, y, 0.0], n: [0.0, 0.0, 1.0], uv: [x, (10.0 - y) / 10.0] };
+        let tris = [[c(0.0, 10.0), c(0.0, 0.0), c(2.0, 0.0)], [c(0.0, 10.0), c(2.0, 0.0), c(2.0, 10.0)]];
+        let bands = shaft_bands(&tris);
+        assert_eq!(bands.len(), SHAFT_BANDS);
+        let area = |t: &[ShaftCorner; 3]| {
+            let (a, b, c) = (t[0].p, t[1].p, t[2].p);
+            ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2.0
+        };
+        for (b, band) in bands.iter().enumerate() {
+            let (top, foot) = (10.0 - b as f64, 9.0 - b as f64);
+            for t in band {
+                assert!(area(t) > 0.0, "winding kept");
+                for k in t {
+                    assert!(k.p[1] <= top + 1e-9 && k.p[1] >= foot - 1e-9);
+                    assert!((k.uv[1] - (10.0 - k.p[1]) / 10.0).abs() < 1e-9);
+                }
+            }
+            assert!((band.iter().map(area).sum::<f64>() - 2.0).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -1405,6 +1904,11 @@ impl Lighting {
         Lighting { roofs, skies, shafts }
     }
 
+    /// Whether any face passes more than `CEILING_GAP` below `p`.
+    fn has_floor_below(&self, p: [f64; 3]) -> bool {
+        Self::faces_at(&self.roofs, p, |y| y < p[1] - CEILING_GAP)
+    }
+
     /// Whether any face passes more than 1.5 m above `p`.
     fn is_roofed(&self, p: [f64; 3]) -> bool {
         Self::covered(&self.roofs, p)
@@ -1412,6 +1916,11 @@ impl Lighting {
 
     /// Whether any face in `cells` passes more than 1.5 m above `p`.
     fn covered(cells: &std::collections::HashMap<(i64, i64), Vec<[[f64; 3]; 3]>>, p: [f64; 3]) -> bool {
+        Self::faces_at(cells, p, |y| y > p[1] + 1.5)
+    }
+
+    /// Whether any face in `cells` whose XZ outline holds `p` passes there at a height `wanted` accepts.
+    fn faces_at(cells: &std::collections::HashMap<(i64, i64), Vec<[[f64; 3]; 3]>>, p: [f64; 3], wanted: impl Fn(f64) -> bool) -> bool {
         let key = ((p[0] / Self::CELL).floor() as i64, (p[2] / Self::CELL).floor() as i64);
         cells.get(&key).is_some_and(|tris| {
             tris.iter().any(|v| {
@@ -1420,15 +1929,20 @@ impl Lighting {
                 let det = ax * bz - az * bx;
                 let (px, pz) = (p[0] - v[0][0], p[2] - v[0][2]);
                 let (u, w) = ((px * bz - pz * bx) / det, (ax * pz - az * px) / det);
-                u >= 0.0 && w >= 0.0 && u + w <= 1.0 && v[0][1] + u * (v[1][1] - v[0][1]) + w * (v[2][1] - v[0][1]) > p[1] + 1.5
+                u >= 0.0 && w >= 0.0 && u + w <= 1.0 && wanted(v[0][1] + u * (v[1][1] - v[0][1]) + w * (v[2][1] - v[0][1]))
             })
         })
     }
 
     fn class(&self, p: [f64; 3]) -> u8 {
         if !self.is_roofed(p) {
-            // Under a skylight the room is at its brightest; elsewhere it is open air.
-            return if Self::covered(&self.skies, p) { 3 } else { 0 };
+            // Under a skylight the room is at its brightest. The roof around a skylight shades
+            // most of the floor below it from the sun, but the wide glass canopy over the last
+            // ramp has no roof near it, so the sun lights the floor there in full, as in open air.
+            let roof_near = [[-1.0, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0]]
+                .iter()
+                .any(|d| self.is_roofed([p[0] + d[0] * SKYLIGHT_ROOF_REACH, p[1], p[2] + d[1] * SKYLIGHT_ROOF_REACH]));
+            return if roof_near && Self::covered(&self.skies, p) { 3 } else { 0 };
         }
         let near = |m: f64| self.shafts.iter().any(|(lo, hi)| p[0] > lo[0] - m && p[0] < hi[0] + m && p[2] > lo[2] - m && p[2] < hi[2] + m && p[1] < hi[1] + 2.0);
         if near(1.0) {
@@ -1450,7 +1964,9 @@ fn face_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
 }
 
 /// The floor face under `c`: the one whose XZ outline holds it, closest below it within 2 m, or
-/// failing that the nearest face centre within 12 m.
+/// failing that the one with the nearest centre, counting height four times over. The big Wii
+/// rainbow pads on the ramps have no floor under them and only gold frames around them, so the
+/// nearest plain floor can be 20 to 40 m away.
 fn floor_under(floors: &[(String, String, [[f64; 3]; 3], [[f64; 2]; 3])], c: [f64; 3]) -> Option<(&String, &String, [[f64; 3]; 3], [[f64; 2]; 3])> {
     let bary = |t: &[[f64; 3]; 3]| {
         let (a, b, d) = (t[0], t[1], t[2]);
@@ -1479,9 +1995,28 @@ fn floor_under(floors: &[(String, String, [[f64; 3]; 3], [[f64; 2]; 3])], c: [f6
             let m = [0, 1, 2].map(|a| f.2.iter().map(|p| p[a]).sum::<f64>() / 3.0);
             (m[0] - c[0]).powi(2) + (m[2] - c[2]).powi(2) + (4.0 * (m[1] - c[1])).powi(2)
         };
-        floors.iter().min_by(|a, b| d(a).total_cmp(&d(b))).filter(|f| d(f) < 144.0)
+        floors.iter().min_by(|a, b| d(a).total_cmp(&d(b)))
     })?;
     Some((&f.0, &f.1, f.2, f.3))
+}
+
+/// Least over most texels per metre in the XZ mapping `floor_uv` takes from a floor face, for a
+/// texture of `size` texels: 1 for a texture laid square, near 0 for one stretched along a line.
+const MIN_FLOOR_SQUARENESS: f64 = 0.5;
+fn texel_squareness(fp: [[f64; 3]; 3], fuv: [[f64; 2]; 3], size: [f64; 2]) -> f64 {
+    let (a, b, c) = (fp[0], fp[1], fp[2]);
+    let den = (b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2]);
+    if den.abs() < 1e-12 {
+        return 0.0;
+    }
+    // d(s, t)/d(x, z), then the texel Jacobian [[du/dx, du/dz], [dv/dx, dv/dz]].
+    let (ds, dt) = ([c[2] - a[2], a[0] - c[0]].map(|v| v / den), [a[2] - b[2], b[0] - a[0]].map(|v| v / den));
+    let j = [0, 1].map(|k| [0, 1].map(|ax| size[k] * (ds[ax] * (fuv[1][k] - fuv[0][k]) + dt[ax] * (fuv[2][k] - fuv[0][k]))));
+    let sq = j[0][0].powi(2) + j[0][1].powi(2) + j[1][0].powi(2) + j[1][1].powi(2);
+    let det = (j[0][0] * j[1][1] - j[0][1] * j[1][0]).abs();
+    let disc = (sq * sq / 4.0 - det * det).max(0.0).sqrt();
+    let (most, least) = ((sq / 2.0 + disc).sqrt(), (sq / 2.0 - disc).max(0.0).sqrt());
+    if most < 1e-12 { 0.0 } else { least / most }
 }
 
 /// `p`'s UV in the plane mapping that a floor face's corners `fp` give their UVs `fuv`, by X and Z.
@@ -1527,12 +2062,134 @@ const GLASS_FLOOR_MAX_Y: f64 = 20.0;
 /// The Wii parking-lot markings texture.
 const ROAD_LINE_TEX: &str = "sh_road_line";
 
-/// Byte offset of the opacity scale in Mt_Rainbow's shader parameters (1 in Mt_Sun's, 0 in its own).
-const RAINBOW_OPACITY_PARAM: usize = 0x2c;
-/// Byte offset of Mt_Glass's opacity in its shader parameters (0.5 as shipped).
-const GLASS_OPACITY_PARAM: usize = 0x78;
-/// Mostly opaque, like the Wii's glass: what is behind it reads only dimly.
-const GLASS_OPACITY: f32 = 0.75;
+/// The Wii palm tree's object id.
+const PALM_GOBJ: u16 = 0x0145;
+/// Palm trunk collision radius and height, in Wii units at scale 1.
+const PALM_TRUNK: [f64; 2] = [70.0, 1400.0];
+/// How far above another floor a floor must pass to count as its ceiling, in metres.
+const CEILING_GAP: f64 = 3.0;
+/// How far from a point under clear glass a roof must stand for the point to count as under a
+/// skylight, in metres.
+const SKYLIGHT_ROOF_REACH: f64 = 8.0;
+/// Faces longer than this, in metres, take the light class that covers most of their area
+/// rather than the one at their centre. Some Wii floors run 130 m along one face.
+const LIGHT_SAMPLE_EDGE: f64 = 6.0;
+
+/// The light class of face `v`: the class at its centre for a small face, and for a longer one
+/// the class most of its area takes, sampled on a grid about every `LIGHT_SAMPLE_EDGE` metres.
+fn face_class(light: &Lighting, v: [[f64; 3]; 3]) -> u8 {
+    let centre = [0, 1, 2].map(|k| (v[0][k] + v[1][k] + v[2][k]) / 3.0);
+    let size = (0..3).map(|i| (0..3).map(|k| (v[(i + 1) % 3][k] - v[i][k]).powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max);
+    if size <= LIGHT_SAMPLE_EDGE {
+        return light.class(centre);
+    }
+    let steps = ((size / LIGHT_SAMPLE_EDGE).ceil() as usize).min(32);
+    let mut count = [0usize; 4];
+    for i in 0..=steps {
+        for j in 0..=(steps - i) {
+            let (l1, l2) = (i as f64 / steps as f64, j as f64 / steps as f64);
+            let p = [0, 1, 2].map(|k| (1.0 - l1 - l2) * v[0][k] + l1 * v[1][k] + l2 * v[2][k]);
+            count[light.class(p) as usize] += 1;
+        }
+    }
+    count[light.class(centre) as usize] += 1;
+    (0..4u8).max_by_key(|&k| (count[k as usize], k == light.class(centre))).unwrap_or(0)
+}
+const GLASS_TEX: &str = "sh_glass";
+/// The glass tint (RGBA): cool teal, at full alpha, since Mt_Sun cuts away texels whose alpha is
+/// below its threshold. The opacity is `GLASS_OPACITY`.
+const GLASS_TINT: [u8; 4] = [170, 212, 216, 255];
+/// Byte offset of what looks like Mt_Sun's opacity in its shader parameters: 1 as shipped, and the
+/// slot the rainbow pipe animates to fade in.
+const SUN_OPACITY_PARAM: usize = 0x2c;
+/// About half opaque, like the Wii's glass: what is behind it reads, but dimly.
+const GLASS_OPACITY: f32 = 0.56;
+/// The Wii skylight shaft texture, its warm white, and the shafts' peak opacity and glow (the
+/// share of `SHAFT_TINT` in their emission) on the glass material.
+const SHAFT_TEX: &str = "sh_spot";
+const SHAFT_TINT: [u8; 3] = [255, 246, 222];
+const SHAFT_OPACITY: f32 = 0.3;
+const SHAFT_GLOW: f64 = 0.45;
+/// How many bands each shaft is cut into down its height.
+const SHAFT_BANDS: usize = 10;
+
+/// A shaft's strength `t` of the way down from the ceiling (0) to its foot (1), at most 1: a short
+/// rise below the skylight, so the ceiling shows no hard line, then a long fade to nothing.
+fn shaft_profile(t: f64) -> f64 {
+    let f = |t: f64| {
+        let r = (t / 0.12).clamp(0.0, 1.0);
+        r * r * (3.0 - 2.0 * r) * (1.0 - t).clamp(0.0, 1.0).powf(1.3)
+    };
+    let peak = (0..=200).map(|i| f(i as f64 / 200.0)).fold(0.0, f64::max);
+    f(t) / peak
+}
+
+/// A shaft vertex: position, normal and UV.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShaftCorner {
+    p: [f64; 3],
+    n: [f64; 3],
+    uv: [f64; 2],
+}
+
+/// The shaft triangles `tris` cut into `SHAFT_BANDS` bands down their height. Each Wii shaft
+/// triangle runs the full height of its curtain, with V growing downward as the texture fades, so
+/// a corner's place down the curtain is its V between the triangle's least and greatest V. A
+/// triangle with no spread in V goes by height instead.
+fn shaft_bands(tris: &[[ShaftCorner; 3]]) -> Vec<Vec<[ShaftCorner; 3]>> {
+    let mut bands = vec![vec![]; SHAFT_BANDS];
+    for tri in tris {
+        let (v0, v1) = tri.iter().fold((f64::MAX, f64::MIN), |(lo, hi), c| (lo.min(c.uv[1]), hi.max(c.uv[1])));
+        let (y0, y1) = tri.iter().fold((f64::MAX, f64::MIN), |(lo, hi), c| (lo.min(c.p[1]), hi.max(c.p[1])));
+        let down = |c: &ShaftCorner| if v1 - v0 > 1e-6 { (c.uv[1] - v0) / (v1 - v0) } else if y1 - y0 > 1e-6 { (y1 - c.p[1]) / (y1 - y0) } else { 0.0 };
+        for (b, band) in bands.iter_mut().enumerate() {
+            let (lo, hi) = (b as f64 / SHAFT_BANDS as f64, (b + 1) as f64 / SHAFT_BANDS as f64);
+            let mut poly: Vec<(ShaftCorner, f64)> = tri.iter().map(|c| (*c, down(c))).collect();
+            // Keep the part at or past `lo`, then the part at or before `hi`.
+            for (edge, keep_above) in [(lo, true), (hi, false)] {
+                let inside = |t: f64| if keep_above { t >= edge } else { t <= edge };
+                let mut out = vec![];
+                for i in 0..poly.len() {
+                    let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                    if inside(a.1) {
+                        out.push(a);
+                    }
+                    if inside(a.1) != inside(b.1) {
+                        let s = (edge - a.1) / (b.1 - a.1);
+                        let mix = |x: &[f64], y: &[f64], k: usize| x[k] + s * (y[k] - x[k]);
+                        let n = [0, 1, 2].map(|k| mix(&a.0.n, &b.0.n, k));
+                        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+                        let c = ShaftCorner { p: [0, 1, 2].map(|k| mix(&a.0.p, &b.0.p, k)), n: n.map(|x| x / len), uv: [0, 1].map(|k| mix(&a.0.uv, &b.0.uv, k)) };
+                        out.push((c, edge));
+                    }
+                }
+                poly = out;
+            }
+            for i in 1..poly.len().saturating_sub(1) {
+                let t = [poly[0].0, poly[i].0, poly[i + 1].0];
+                if face_normal(t[0].p, t[1].p, t[2].p) != [0.0; 3] {
+                    band.push(t);
+                }
+            }
+        }
+    }
+    bands
+}
+
+/// The Wii's whole-course lightmap, which some materials pair with a tiled albedo.
+const LIGHTMAP_TEX: &str = "sh_shadow";
+
+/// How far UV0 moves along V each frame on the materials copied from the scrolling donors: the
+/// model's one ShapeUVAnim scroll, which `main` writes into its ModelInfo.
+pub const UV_SCROLL_PER_FRAME: f64 = 0.02;
+
+/// Whether a Wii texture scroll of `speed` (repeats per frame along S and T, in the UVs the model
+/// stores) is close enough to the model's one scroll to take it: along +T, at most a tenth as
+/// fast sideways, and within a factor of two of `UV_SCROLL_PER_FRAME`.
+fn takes_uv_scroll(speed: [f64; 2]) -> bool {
+    let [s, t] = speed;
+    t > 0.0 && s.abs() <= 0.1 * t && (0.5..=2.0).contains(&(t / UV_SCROLL_PER_FRAME))
+}
 
 /// A glass face that light and sight pass through: skylights and shop windows. Flat glass near
 /// the ground is the fountain floor and stays solid.
@@ -1561,10 +2218,28 @@ fn subset(positions: &[[f64; 3]], normals: &[[f64; 3]], uvs: &[[f64; 2]], tris: 
     (p, n, uv, idx)
 }
 
+/// `values` for the vertices `subset` keeps, in the order it keeps them.
+fn subset_values(values: &[[f64; 2]], tris: &[u32]) -> Vec<[f64; 2]> {
+    let mut seen = std::collections::HashSet::new();
+    tris.iter().filter(|&&i| seen.insert(i)).map(|&i| values[i as usize]).collect()
+}
+
+/// A lightmap as an occlusion map: its brightest channel replicated across RGBA (`[2, 2, 2, 2]`),
+/// scaled so the brightest tenth of it is unshaded.
+fn lightmap_occ(rgba: &[u8]) -> Vec<u8> {
+    let lum: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0].max(p[1]).max(p[2])).collect();
+    let mut sorted = lum.clone();
+    sorted.sort_unstable();
+    let top = sorted.get(sorted.len() * 9 / 10).copied().unwrap_or(255).max(1) as f32;
+    lum.iter().flat_map(|&l| [(l as f32 * 255.0 / top).round().min(255.0) as u8; 4]).collect()
+}
+
 /// Albedo gains (R, G, B) for faces under a roof, near a skylight shaft (`spot_m`), and under one.
+/// They stay gentle: each face takes one whole, so a strong gain draws a hard-edged patch, and the
+/// floors under the skylights take the real sun through the glass besides.
 const WARM_INDOOR: [f32; 3] = [1.00, 0.92, 0.80];
-const WARM_HALO: [f32; 3] = [1.30, 1.10, 0.86];
-const WARM_LIT: [f32; 3] = [1.70, 1.40, 1.00];
+const WARM_HALO: [f32; 3] = [1.12, 1.03, 0.88];
+const WARM_LIT: [f32; 3] = [1.26, 1.12, 0.94];
 
 /// The image followed by its mirror image along each of `axes` (S, T).
 fn mirror_double(rgba: &[u8], w: usize, h: usize, axes: [bool; 2]) -> (Vec<u8>, usize, usize) {
