@@ -98,6 +98,24 @@ fn collect_trampoline_contacts(set: &mut Byml) {
 /// The narrowest gate on a lap side rail, in metres.
 const LAP_SIDE_RAIL_MIN_WIDTH: f32 = 60.0;
 
+/// How far a lap gate reaches above and below its point, in metres: less than the gap between
+/// two floors of a course that crosses over itself, so a kart on one never crosses the other's.
+const LAP_GATE_REACH: f32 = 12.0;
+
+/// How far a lap gate stays from a route that crosses its line backwards, in metres, and the
+/// least it reaches to either side.
+const LAP_GATE_CLEAR: f32 = 30.0;
+const LAP_GATE_MIN_SIDE: f32 = 10.0;
+
+/// The `RectSize` and `RectOffset` of a lap gate that reaches `left` and `right` of its point
+/// (towards -X and +X of its own frame) and `LAP_GATE_REACH` above and below it.
+fn lap_gate_rect(left: f32, right: f32) -> ([f32; 2], [f32; 2]) {
+    ([left + right, 2.0 * LAP_GATE_REACH], [(right - left) / 2.0, LAP_GATE_REACH])
+}
+
+/// How far from a route point the road can be for Lakitu to set a kart down there, in Wii units.
+const RECOVER_REACH: f64 = 150.0;
+
 /// How far a dash panel sits above the Wii pad under it, in metres: far enough that the two don't
 /// fight for depth seen from afar.
 const DASH_PANEL_LIFT: f32 = 0.06;
@@ -1298,6 +1316,9 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
     let mut kmp_enpt_loop: Vec<[f32; 3]> = vec![];
     let mut route_edges: Vec<(Vec3, Vec3)> = vec![];
     let mut kmp_ckpt_loop: Vec<[f32; 3]> = vec![];
+    // The width of the lap gate at each of those checkpoints, in metres.
+    let mut kmp_ckpt_widths: Vec<f32> = vec![];
+    let mut course_kcl: Vec<kcl::Triangle> = vec![];
     // Every CKPT as a lap gate: position, gate width in metres, the gates it leads to, and the
     // checkpoint line from its left end to its right end in world X and Z.
     let mut lap_gates: Vec<([f32; 3], f32, Vec<usize>, [f32; 2])> = vec![];
@@ -1340,100 +1361,17 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
             let model = chevron::typical(&barriers).ok_or("the chevron barrier model is here, but the course model beside the KMP has no barriers")?;
             chevrons = barriers.iter().map(|b| (Vec3::from(to_world(b.base)), b.yaw() as f32 + yaw, chevron::scale_to(b, model).map(|v| v as f32))).collect();
         }
-        let enpt = parsed.rows("ENPT");
-        let enph = parsed.rows("ENPH");
-        let all_enpt_world: Vec<[f32; 3]> = enpt.iter().map(|r| to_world(kmp::vec3(r, "pos"))).collect();
         route_edges = enpt_edges(&parsed, |p| Vec3::from(to_world(p)));
-        if !enpt.is_empty() && !enph.is_empty() {
-            let mut visited = BTreeSet::new();
-            let mut group = 0usize;
-            while group < enph.len() && visited.insert(group) {
-                let start = enph[group]["start"][0] as usize;
-                let len = enph[group]["length"][0] as usize;
-                for i in start..(start + len).min(enpt.len()) {
-                    kmp_enpt_loop.push(all_enpt_world[i]);
-                }
-                let next = enph[group]["next"].iter().map(|&v| v as usize).find(|&n| n < enph.len() && n != 255);
-                match next {
-                    Some(n) => group = n,
-                    None => break,
-                }
-            }
-        }
-        // Trace CKPH -> CKPT midpoints for LapPathGraph so both left and right branches stay in bounds.
-        let ckpt = parsed.rows("CKPT");
-        let ckph = parsed.rows("CKPH");
-        let course_kcl = match fs::read(kp.with_file_name("course.kcl")) {
+        kmp_enpt_loop = main_route(&parsed).into_iter().map(&to_world).collect();
+        course_kcl = match fs::read(kp.with_file_name("course.kcl")) {
             Ok(d) => kcl::parse(&d)?,
             Err(_) => vec![],
         };
-        let mut gate_mid: Vec<[f64; 2]> = vec![[0.0; 2]; ckpt.len()];
-        lap_gates = vec![([0.0; 3], 0.0, vec![], [0.0; 2]); ckpt.len()];
-        for (g, h) in ckph.iter().enumerate() {
-            let (start, len) = (h["start"][0] as usize, h["length"][0] as usize);
-            lap_groups.push((start, len, h["next"].iter().map(|&v| v as usize).filter(|&n| n < ckph.len() && n != g).collect()));
-            for i in start..(start + len).min(ckpt.len()) {
-                let (l, r) = (&ckpt[i]["left"], &ckpt[i]["right"]);
-                let (mx, mz) = ((l[0] + r[0]) * 0.5, (l[1] + r[1]) * 0.5);
-                let p = to_world([mx, origin[1], mz]);
-                let width = ((l[0] - r[0]).hypot(l[1] - r[1]) * convert::SCALE[0]) as f32 + 24.0;
-                let next = if i + 1 < start + len {
-                    vec![i + 1]
-                } else {
-                    h["next"].iter().map(|&v| v as usize).filter(|&n| n < ckph.len() && n != g).map(|n| ckph[n]["start"][0] as usize).collect()
-                };
-                let (wl, wr) = (to_world([l[0], origin[1], l[1]]), to_world([r[0], origin[1], r[1]]));
-                lap_gates[i] = ([p[0], 0.0, p[2]], width, next, [wr[0] - wl[0], wr[2] - wl[2]]);
-                gate_mid[i] = [mx, mz];
-            }
-        }
-        // The course crosses over itself, so the enemy-route point nearest a gate in plan can be on
-        // another floor. Walking the gates in route order, each takes the route point that is close
-        // both in plan and in height to the gate before it, then snaps to the floor nearest that.
-        let enpt_wii: Vec<[f64; 3]> = enpt.iter().map(|r| kmp::vec3(r, "pos")).collect();
-        let mut gate_wii_y: Vec<Option<f64>> = vec![None; ckpt.len()];
-        for i in 0..ckpt.len() {
-            let prev_y = if i == 0 {
-                origin[1]
-            } else {
-                (0..ckpt.len()).find(|&j| lap_gates[j].2.contains(&i) && gate_wii_y[j].is_some()).and_then(|j| gate_wii_y[j]).unwrap_or(origin[1])
-            };
-            let [mx, mz] = gate_mid[i];
-            let score = |q: &[f64; 3]| (q[0] - mx).powi(2) + (q[2] - mz).powi(2) + (2.0 * (q[1] - prev_y)).powi(2);
-            let route_y = enpt_wii.iter().min_by(|a_, b_| score(a_).total_cmp(&score(b_))).map_or(prev_y, |q| q[1]);
-            let y = kcl::floor_at(&course_kcl, mx, mz, route_y, 150.0).unwrap_or(route_y);
-            gate_wii_y[i] = Some(y);
-            lap_gates[i].0[1] = to_world([mx, y, mz])[1];
-        }
-        if !ckpt.is_empty() && !ckph.is_empty() {
-            let mut visited = BTreeSet::new();
-            let mut group = 0usize;
-            while group < ckph.len() && visited.insert(group) {
-                let start = ckph[group]["start"][0] as usize;
-                let len = ckph[group]["length"][0] as usize;
-                for i in start..(start + len).min(ckpt.len()) {
-                    let l = &ckpt[i]["left"];
-                    let r = &ckpt[i]["right"];
-                    let mx = (l[0] + r[0]) * 0.5;
-                    let mz = (l[1] + r[1]) * 0.5;
-                    let p_xz = to_world([mx, origin[1], mz]);
-                    // Pick elevation from nearest ENPT in XZ so multi-level floors match.
-                    let y = all_enpt_world
-                        .iter()
-                        .min_by(|a_pt, b_pt| {
-                            let da = (a_pt[0] - p_xz[0]).powi(2) + (a_pt[2] - p_xz[2]).powi(2);
-                            let db = (b_pt[0] - p_xz[0]).powi(2) + (b_pt[2] - p_xz[2]).powi(2);
-                            da.total_cmp(&db)
-                        })
-                        .map_or(a.at.y, |p| p[1]);
-                    kmp_ckpt_loop.push([p_xz[0], y, p_xz[2]]);
-                }
-                let next = ckph[group]["next"].iter().map(|&v| v as usize).find(|&n| n < ckph.len() && n != 255);
-                match next {
-                    Some(n) => group = n,
-                    None => break,
-                }
-            }
+        (lap_gates, lap_groups) = checkpoint_gates(&parsed, &course_kcl, &to_world);
+        // The lap loop runs through the main loop's checkpoints at the height of their floor.
+        for i in loop_checkpoints(&lap_groups).into_iter().filter(|&i| i < lap_gates.len()) {
+            kmp_ckpt_loop.push(lap_gates[i].0);
+            kmp_ckpt_widths.push(lap_gates[i].1);
         }
         // Item boxes sit on the course floor: KMP heights are only roughly at ground level, and the
         // box model is centred on its origin, so it is lifted by its half height plus a gap.
@@ -1559,6 +1497,11 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
             lap_branches.extend(rails);
             continue;
         }
+        let to_wii = |p: [f32; 3]| {
+            let (x, z) = (p[0] - a.at.x, p[2] - a.at.z);
+            let d = [cy * x - sy * z, p[1] - a.at.y, sy * x + cy * z];
+            [0, 1, 2].map(|i| d[i] as f64 / convert::SCALE[i] + kmp_origin[i])
+        };
         let pts = r.array_mut("Points");
         let n = pts.len();
         let src_loop = if is_lap && !kmp_ckpt_loop.is_empty() {
@@ -1566,7 +1509,14 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
         } else {
             &kmp_enpt_loop
         };
-        let sampled = if !src_loop.is_empty() {
+        let loop_gates = if is_lap && !kmp_ckpt_loop.is_empty() {
+            loop_lap_gates(&kmp_ckpt_loop, &kmp_ckpt_widths, &kmp_enpt_loop, &route_edges, n, a.at)
+        } else {
+            vec![]
+        };
+        let sampled = if !loop_gates.is_empty() {
+            loop_gates.iter().map(|g| g.0).collect()
+        } else if !src_loop.is_empty() {
             resample_loop(src_loop, n, a.at)
         } else {
             // Rigid fallback if no KMP was passed.
@@ -1586,9 +1536,18 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
             p.insert("Translation", Byml::floats(&cur));
             p.insert("Rotate", Byml::floats(&[0.0, dir_yaw, 0.0]));
             if is_lap {
-                // Wide full-track checkpoint gate covering both split paths and multi-level ramps.
-                p.insert("RectSize", Byml::floats(&[240.0, 160.0]));
-                p.insert("RectOffset", Byml::floats(&[0.0, 0.0]));
+                // Without checkpoints, wide enough for any road.
+                let (size, offset) = loop_gates.get(i).map_or_else(|| lap_gate_rect(120.0, 120.0), |g| (g.1, g.2));
+                p.insert("RectSize", Byml::floats(&size));
+                p.insert("RectOffset", Byml::floats(&offset));
+            } else if rname == "RoutePathGraph" {
+                // The donor's route says where Lakitu sets a kart down on the donor's road, point by
+                // point. Here every point on the road takes a kart, and no point off it does.
+                let on_road = course_kcl.is_empty() || {
+                    let q = to_wii(cur);
+                    kcl::floor_at(&course_kcl, q[0], q[2], q[1], RECOVER_REACH).is_some()
+                };
+                set_recover(p, on_road);
             }
             let is_last = i + 1 == n;
             if let Some(Byml::Array(links)) = p.get_mut("Links") {
@@ -1840,6 +1799,183 @@ fn place_chevrons(document: &mut Document, catalog: &Catalog, chevrons: &[(Vec3,
     Ok(())
 }
 
+/// Every CKPT of `k` as a lap gate (position, gate width in metres, the gates it leads to, and
+/// the checkpoint line from its left end to its right end in world X and Z) and the CKPH groups
+/// (first CKPT, length, and the groups that follow). A gate is 24 m wider than its checkpoint
+/// line and stands on the floor of `floors` under the line's middle.
+fn checkpoint_gates(
+    k: &kmp::Kmp,
+    floors: &[kcl::Triangle],
+    to_world: &dyn Fn([f64; 3]) -> [f32; 3],
+) -> (Vec<([f32; 3], f32, Vec<usize>, [f32; 2])>, Vec<(usize, usize, Vec<usize>)>) {
+    let (ckpt, ckph) = (k.rows("CKPT"), k.rows("CKPH"));
+    let origin = k.start().unwrap_or([0.0; 3]);
+    let mut gate_mid: Vec<[f64; 2]> = vec![[0.0; 2]; ckpt.len()];
+    let mut gates = vec![([0.0; 3], 0.0, vec![], [0.0; 2]); ckpt.len()];
+    let mut groups = vec![];
+    for (g, h) in ckph.iter().enumerate() {
+        let (start, len) = (h["start"][0] as usize, h["length"][0] as usize);
+        groups.push((start, len, h["next"].iter().map(|&v| v as usize).filter(|&n| n < ckph.len() && n != g).collect()));
+        for i in start..(start + len).min(ckpt.len()) {
+            let (l, r) = (&ckpt[i]["left"], &ckpt[i]["right"]);
+            let (mx, mz) = ((l[0] + r[0]) * 0.5, (l[1] + r[1]) * 0.5);
+            let p = to_world([mx, origin[1], mz]);
+            let width = ((l[0] - r[0]).hypot(l[1] - r[1]) * convert::SCALE[0]) as f32 + 24.0;
+            let next = if i + 1 < start + len {
+                vec![i + 1]
+            } else {
+                h["next"].iter().map(|&v| v as usize).filter(|&n| n < ckph.len() && n != g).map(|n| ckph[n]["start"][0] as usize).collect()
+            };
+            let (wl, wr) = (to_world([l[0], origin[1], l[1]]), to_world([r[0], origin[1], r[1]]));
+            gates[i] = ([p[0], 0.0, p[2]], width, next, [wr[0] - wl[0], wr[2] - wl[2]]);
+            gate_mid[i] = [mx, mz];
+        }
+    }
+    // The course crosses over itself, so the enemy-route point nearest a gate in plan can be on
+    // another floor. Walking the gates in route order, each takes the route point that is close
+    // both in plan and in height to the gate before it, then snaps to the floor nearest that.
+    let enpt_wii: Vec<[f64; 3]> = k.rows("ENPT").iter().map(|r| kmp::vec3(r, "pos")).collect();
+    let mut gate_wii_y: Vec<Option<f64>> = vec![None; ckpt.len()];
+    for i in 0..ckpt.len() {
+        let prev_y = if i == 0 {
+            origin[1]
+        } else {
+            (0..ckpt.len()).find(|&j| gates[j].2.contains(&i) && gate_wii_y[j].is_some()).and_then(|j| gate_wii_y[j]).unwrap_or(origin[1])
+        };
+        let [mx, mz] = gate_mid[i];
+        let score = |q: &[f64; 3]| (q[0] - mx).powi(2) + (q[2] - mz).powi(2) + (2.0 * (q[1] - prev_y)).powi(2);
+        let route_y = enpt_wii.iter().min_by(|a_, b_| score(a_).total_cmp(&score(b_))).map_or(prev_y, |q| q[1]);
+        let y = kcl::floor_at(floors, mx, mz, route_y, 150.0).unwrap_or(route_y);
+        gate_wii_y[i] = Some(y);
+        gates[i].0[1] = to_world([mx, y, mz])[1];
+    }
+    (gates, groups)
+}
+
+/// The enemy route round the main loop: the points of ENPH group 0, then of each group's first
+/// successor in turn.
+fn main_route(k: &kmp::Kmp) -> Vec<[f64; 3]> {
+    let (enpt, enph) = (k.rows("ENPT"), k.rows("ENPH"));
+    let mut route = vec![];
+    let mut visited = BTreeSet::new();
+    let mut group = 0usize;
+    while group < enph.len() && visited.insert(group) {
+        let (start, len) = (enph[group]["start"][0] as usize, enph[group]["length"][0] as usize);
+        route.extend((start..(start + len).min(enpt.len())).map(|i| kmp::vec3(&enpt[i], "pos")));
+        match enph[group]["next"].iter().map(|&v| v as usize).find(|&n| n < enph.len() && n != 255) {
+            Some(n) => group = n,
+            None => break,
+        }
+    }
+    route
+}
+
+/// The checkpoints of the main loop in order: those of CKPH group 0, then of each group's first
+/// successor in turn.
+fn loop_checkpoints(groups: &[(usize, usize, Vec<usize>)]) -> Vec<usize> {
+    let mut chain = vec![];
+    let mut g = 0usize;
+    while g < groups.len() && !chain.contains(&g) {
+        chain.push(g);
+        match groups[g].2.first() {
+            Some(&n) if n != 0 => g = n,
+            _ => break,
+        }
+    }
+    chain.iter().flat_map(|&g| groups[g].0..groups[g].0 + groups[g].1).collect()
+}
+
+/// The loop's lap gates: `count` points spaced evenly round the checkpoints `ckpts` from the one
+/// nearest `start`, each with its `RectSize` and `RectOffset`. The game follows a kart round the
+/// lap by the gates it crosses, and Lakitu works from that place, so a kart must cross each gate
+/// once, forwards. A gate stands at the height of `route`, the main route, where that crosses it,
+/// so a kart on the road is within its reach. It is as wide as the checkpoint nearest it
+/// (`widths`), but stops `LAP_GATE_CLEAR` short of any stretch of `edges`, every route, that
+/// crosses its line backwards within its reach in height.
+fn loop_lap_gates(ckpts: &[[f32; 3]], widths: &[f32], route: &[[f32; 3]], edges: &[(Vec3, Vec3)], count: usize, start: Vec3) -> Vec<([f32; 3], [f32; 2], [f32; 2])> {
+    let mut at = resample_loop(ckpts, count, start);
+    let n = at.len();
+    // Each gate's heading, as its point gets it, and the unit vector to its right.
+    let frames: Vec<(Vec3, Vec3)> = (0..n)
+        .map(|i| {
+            let yaw = (at[(i + 1) % n][0] - at[i][0]).atan2(at[(i + 1) % n][2] - at[i][2]);
+            (Vec3::new(yaw.sin(), 0.0, yaw.cos()), Vec3::new(yaw.cos(), 0.0, -yaw.sin()))
+        })
+        .collect();
+    // Where a kart driving from `a` to `b` crosses gate `i`'s line: how far right of its point,
+    // how far above it, and whether forwards.
+    let crossing = |i: usize, at: &[[f32; 3]], a: Vec3, b: Vec3| {
+        let (g, (fwd, right)) = (Vec3::from(at[i]), frames[i]);
+        let (sa, sb) = ((a - g).dot(fwd), (b - g).dot(fwd));
+        ((sa < 0.0) != (sb < 0.0)).then(|| {
+            let p = a.lerp(b, sa / (sa - sb));
+            ((p - g).dot(right), p.y - g.y, sb > sa)
+        })
+    };
+    // The route is walked forwards with the gates, so a gate never takes the height of a floor
+    // the route reaches later, above or below it.
+    let dense: Vec<Vec3> = (0..route.len())
+        .flat_map(|i| {
+            let (a, b) = (Vec3::from(route[i]), Vec3::from(route[(i + 1) % route.len()]));
+            let steps = (a.distance(b) / 2.0).ceil().max(1.0) as usize;
+            (0..steps).map(move |s| a.lerp(b, s as f32 / steps as f32))
+        })
+        .collect();
+    if !dense.is_empty() && n > 0 {
+        let step = dense.len() / n;
+        let nearest = (0..dense.len()).min_by(|&a, &b| Vec3::from(at[0]).distance(dense[a]).total_cmp(&Vec3::from(at[0]).distance(dense[b]))).unwrap_or(0);
+        let mut j = (nearest + dense.len() - step / 2) % dense.len();
+        for i in 0..n {
+            let found = (0..2 * step.max(1)).map(|s| (j + s) % dense.len()).find_map(|k| {
+                let (side, dy, forwards) = crossing(i, &at, dense[k], dense[(k + 1) % dense.len()])?;
+                (forwards && side.abs() <= 150.0).then_some((k, dy))
+            });
+            if let Some((k, dy)) = found {
+                at[i][1] += dy;
+                j = k;
+            }
+        }
+    }
+    (0..n)
+        .map(|i| {
+            let d = |q: &[f32; 3]| Vec3::from(*q).distance_squared(Vec3::from(at[i]));
+            let half = ckpts.iter().zip(widths).min_by(|a, b| d(a.0).total_cmp(&d(b.0))).map_or(120.0, |(_, &w)| w / 2.0);
+            let (mut left, mut right) = (half, half);
+            for &(a, b) in edges {
+                let Some((side, dy, false)) = crossing(i, &at, a, b) else { continue };
+                if dy.abs() > LAP_GATE_REACH + 5.0 {
+                    continue;
+                }
+                let reach = (side.abs() - LAP_GATE_CLEAR).max(LAP_GATE_MIN_SIDE);
+                if side < 0.0 {
+                    left = left.min(reach);
+                } else {
+                    right = right.min(reach);
+                }
+            }
+            let (size, offset) = lap_gate_rect(left, right);
+            (at[i], size, offset)
+        })
+        .collect()
+}
+
+/// Let Lakitu set a kart down at route point `p` (`on_road`), or never there.
+fn set_recover(p: &mut Byml, on_road: bool) {
+    if p.get("Dynamic").is_none() && !on_road {
+        p.insert("Dynamic", Byml::map());
+    }
+    let Some(d) = p.get_mut("Dynamic") else { return };
+    d.remove("IsRecoverDash");
+    if on_road {
+        d.remove("RecoverType");
+    } else {
+        d.insert("RecoverType", Byml::I32(3));
+    }
+    if d.as_map().is_some_and(|m| m.is_empty()) {
+        p.remove("Dynamic");
+    }
+}
+
 /// Rails for the Wii checkpoint branches the full-width loop skips (the shortcut tunnel), so
 /// karts on them stay on the lap path. Each is entered from the loop node nearest where the Wii
 /// branch leaves and leads back to the loop node nearest where it rejoins, with gates at least
@@ -1872,7 +2008,10 @@ fn lap_side_rails(lap: &mut Byml, gates: &[([f32; 3], f32, Vec<usize>, [f32; 2])
         for p in pts.iter_mut() {
             // RectSize is [width, height], which `byml::vec3` reads as its default.
             let w = p.array("RectSize").first().and_then(Byml::as_f64).unwrap_or(0.0) as f32;
-            p.insert("RectSize", Byml::floats(&[w.max(LAP_SIDE_RAIL_MIN_WIDTH), 160.0]));
+            let half = w.max(LAP_SIDE_RAIL_MIN_WIDTH) / 2.0;
+            let (size, offset) = lap_gate_rect(half, half);
+            p.insert("RectSize", Byml::floats(&size));
+            p.insert("RectOffset", Byml::floats(&offset));
         }
         let (Some(first), Some(last)) = (pts.first().and_then(|p| p.u64_of("Hash")), pts.last().and_then(|p| p.u64_of("Hash"))) else { continue };
         // build_lap_rails numbers a CKPT's node by its index in the low bits.
@@ -2015,10 +2154,9 @@ fn build_lap_rails(template: &Byml, gates: &[([f32; 3], f32, Vec<usize>, [f32; 2
                     let yaw = fwd[0].atan2(fwd[1]);
                     p.insert("Translation", Byml::floats(pos));
                     p.insert("Rotate", Byml::floats(&[0.0, yaw, 0.0]));
-                    // As tall as the full-width layout's gates, so ramps and escalators between
-                    // floors stay inside them.
-                    p.insert("RectSize", Byml::floats(&[*width, 160.0]));
-                    p.insert("RectOffset", Byml::floats(&[0.0, 0.0]));
+                    let (size, offset) = lap_gate_rect(*width / 2.0, *width / 2.0);
+                    p.insert("RectSize", Byml::floats(&size));
+                    p.insert("RectOffset", Byml::floats(&offset));
                     // A node links to every successor that isn't simply the next node in its rail.
                     let links: Vec<Byml> = next
                         .iter()
@@ -2311,6 +2449,98 @@ mod tests {
         }
         assert_eq!(copies.len(), 2, "{:?}", copies.keys());
         assert_eq!(draw_shortfalls(document.actors(), &copies).unwrap(), vec![]);
+    }
+
+    /// The game follows a kart round the lap by the gates it crosses, and Lakitu works from that
+    /// place. Driving Coconut Mall's route crosses each gate of the loop once, forwards and in
+    /// order, and no stretch of any route crosses a gate backwards. The 240 m gates of ExpFix70
+    /// reached from the first hall across the plaza at the foot of the spiral after the second
+    /// fountain, where the route crossed one backwards.
+    #[test]
+    fn coconut_mall_route_crosses_each_lap_gate_once_forwards() {
+        let Some((dir, k, to_world)) = wii_kmp() else { return };
+        let floors = kcl::parse(&fs::read(dir.join("course.kcl")).unwrap()).unwrap();
+        let (gates, groups) = checkpoint_gates(&k, &floors, &to_world);
+        let ids = loop_checkpoints(&groups);
+        let (ckpts, widths): (Vec<[f32; 3]>, Vec<f32>) = ids.iter().map(|&i| (gates[i].0, gates[i].1)).unzip();
+        let enpt_loop: Vec<[f32; 3]> = main_route(&k).into_iter().map(&to_world).collect();
+        let edges = enpt_edges(&k, |p| Vec3::from(to_world(p)));
+        // As many gates as the donor course's lap loop has points.
+        let rects = loop_lap_gates(&ckpts, &widths, &enpt_loop, &edges, 36, Vec3::ZERO);
+        // Each gate's point, heading, and reach to its left and right.
+        let lap: Vec<(Vec3, Vec3, f32, f32)> = (0..rects.len())
+            .map(|i| {
+                let (cur, next) = (Vec3::from(rects[i].0), Vec3::from(rects[(i + 1) % rects.len()].0));
+                let (size, offset) = (rects[i].1, rects[i].2);
+                assert_eq!((size[1], offset[1]), (2.0 * LAP_GATE_REACH, LAP_GATE_REACH));
+                (cur, Vec3::new(next.x - cur.x, 0.0, next.z - cur.z).normalize(), size[0] / 2.0 - offset[0], size[0] / 2.0 + offset[0])
+            })
+            .collect();
+        // Where a kart driving from `a` to `b` crosses gate `g`, or passes within `past` metres
+        // of either end of it: forwards (true) or backwards.
+        let crossing = |g: &(Vec3, Vec3, f32, f32), a: Vec3, b: Vec3, past: f32| {
+            let (sa, sb) = ((a - g.0).dot(g.1), (b - g.0).dot(g.1));
+            let side = (a - g.0).dot(Vec3::new(g.1.z, 0.0, -g.1.x));
+            ((sa < 0.0) != (sb < 0.0) && side >= -g.2 - past && side <= g.3 + past && (a.y - g.0.y).abs() <= LAP_GATE_REACH).then_some(sb > sa)
+        };
+        let steps = |a: Vec3, b: Vec3| {
+            let n = (a.distance(b) / 0.5).ceil().max(1.0) as usize;
+            (0..n).map(move |s| (a.lerp(b, s as f32 / n as f32), a.lerp(b, (s + 1) as f32 / n as f32)))
+        };
+        let route: Vec<Vec3> = enpt_loop.iter().map(|&p| Vec3::from(p)).collect();
+        let mut crossed: Vec<Vec<(f32, bool)>> = vec![vec![]; lap.len()];
+        let mut d = 0.0;
+        for i in 0..route.len() {
+            let (a, b) = (route[i], route[(i + 1) % route.len()]);
+            for (p, q) in steps(a, b) {
+                for (n, g) in lap.iter().enumerate() {
+                    if let Some(forwards) = crossing(g, p, q, 0.0) {
+                        crossed[n].push((d + a.distance(p), forwards));
+                    }
+                }
+            }
+            d += a.distance(b);
+        }
+        for (n, c) in crossed.iter().enumerate() {
+            assert!(matches!(c[..], [(_, true)]), "lap gate {n} at {:.0?}, reaching {:.0} m left and {:.0} m right, is crossed {c:.0?}", lap[n].0, lap[n].2, lap[n].3);
+        }
+        let first = (0..lap.len()).min_by(|&a, &b| crossed[a][0].0.total_cmp(&crossed[b][0].0)).unwrap();
+        let order: Vec<f32> = (0..lap.len()).map(|n| crossed[(first + n) % lap.len()][0].0).collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "the route crosses the lap gates out of order: {order:.0?}");
+        // Nor does a kart 20 m to the side of a route cross one backwards.
+        for &(a, b) in &edges {
+            for (p, q) in steps(a, b) {
+                for (n, g) in lap.iter().enumerate() {
+                    assert_ne!(crossing(g, p, q, 20.0), Some(false), "a route crosses lap gate {n} backwards at {p:.0?}");
+                }
+            }
+        }
+    }
+
+    /// Lakitu sets a kart down at a route point on the road whatever the donor's point said, and
+    /// never at one off it. What else the donor's point says stays.
+    #[test]
+    fn route_points_take_a_kart_only_on_the_road() {
+        let point = || {
+            let mut d = Byml::map();
+            d.insert("RecoverType", Byml::I32(3));
+            d.insert("IsRecoverDash", Byml::Bool(true));
+            d.insert("IsKillerReleasable", Byml::Bool(true));
+            let mut p = Byml::map();
+            p.insert("Dynamic", d);
+            p
+        };
+        let keys = |p: &Byml| p.get("Dynamic").and_then(Byml::as_map).map_or(vec![], |m| m.keys().cloned().collect::<Vec<_>>());
+        let mut p = point();
+        set_recover(&mut p, true);
+        assert_eq!(keys(&p), ["IsKillerReleasable"]);
+        set_recover(&mut p, false);
+        assert_eq!(p.get("Dynamic").and_then(|d| d.get("RecoverType")).and_then(Byml::as_f64), Some(3.0));
+        let mut bare = Byml::map();
+        set_recover(&mut bare, true);
+        assert!(bare.get("Dynamic").is_none());
+        set_recover(&mut bare, false);
+        assert_eq!(keys(&bare), ["RecoverType"]);
     }
 
     #[test]
