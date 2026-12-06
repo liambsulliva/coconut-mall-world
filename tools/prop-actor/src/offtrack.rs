@@ -2,6 +2,7 @@
 //! walls. Mario Kart World fences few courses with invisible walls: a kart that leaves the track
 //! lands on pickup ground instead.
 
+use crate::rails::Clearance;
 use crate::{kcl, kmp};
 use std::collections::HashMap;
 
@@ -38,6 +39,8 @@ pub struct Track {
     /// other walls.
     walls: Vec<([[f64; 3]; 3], bool)>,
     wall_grid: HashMap<(i64, i64), Vec<usize>>,
+    /// The space around the grind rails, which is never off the track.
+    clearance: Option<Clearance>,
 }
 
 fn cell(x: f64, z: f64) -> (i64, i64) {
@@ -190,7 +193,17 @@ impl Track {
                 }
             }
         }
-        Track { quads, route, route_grid, walls, wall_grid }
+        Track { quads, route, route_grid, walls, wall_grid, clearance: None }
+    }
+
+    /// The same track, with no floor in `clearance` off it.
+    pub fn with_clearance(mut self, clearance: Option<Clearance>) -> Track {
+        self.clearance = clearance;
+        self
+    }
+
+    fn near_rail(&self, v: &[[f64; 3]; 3]) -> bool {
+        self.clearance.as_ref().is_some_and(|c| c.touches(v))
     }
 
     /// Points along the enemy and item routes.
@@ -243,6 +256,9 @@ impl Track {
     /// points there behind a wall, an invisible wall for at least one of them. Visible walls alone
     /// stand between lanes as often as between track and the ground beside it.
     pub fn is_off(&self, p: [f64; 3]) -> bool {
+        if self.clearance.as_ref().is_some_and(|c| c.contains(p)) {
+            return false;
+        }
         let q = [p[0], p[2]];
         if !self.quads.iter().any(|quad| in_poly(quad, q[0], q[1]) || (0..4).any(|i| seg_dist(q, quad[i], quad[(i + 1) % 4]) <= MARGIN)) {
             return true;
@@ -301,7 +317,7 @@ impl Track {
             out.push((v, false));
             return;
         }
-        if offs == n {
+        if offs == n && !self.near_rail(&v) {
             out.push((v, !self.under_route(&v)));
             return;
         }
@@ -331,8 +347,9 @@ impl Track {
                     offs += *cache.entry(key).or_insert_with(|| self.is_off(p)) as usize;
                 }
             }
-            if offs == 0 || offs == 25 || (x1 - x0).max(z1 - z0) <= MIN_GROUND_PIECE {
-                out.push(([x0, z0, x1, z1], offs == 25));
+            let near_rail = offs == 25 && [[[x0, y, z0], [x1, y, z0], [x1, y, z1]], [[x0, y, z0], [x1, y, z1], [x0, y, z1]]].iter().any(|t| self.near_rail(t));
+            if offs == 0 || (offs == 25 && !near_rail) || (x1 - x0).max(z1 - z0) <= MIN_GROUND_PIECE {
+                out.push(([x0, z0, x1, z1], offs == 25 && !near_rail));
                 continue;
             }
             let (xm, zm) = ((x0 + x1) / 2.0, (z0 + z1) / 2.0);
@@ -471,7 +488,7 @@ mod tests {
         // A wall 1000 long across x = 0, standing on y = 0 and 400 tall.
         let wall = [[0.0, 0.0, -500.0], [0.0, 0.0, 500.0], [0.0, 400.0, 0.0]];
         let grid = HashMap::from([(-1, -1), (-1, 0), (0, -1), (0, 0)].map(|c| (c, vec![0])));
-        let track = Track { quads: vec![], route: vec![], route_grid: HashMap::new(), walls: vec![(wall, true)], wall_grid: grid };
+        let track = Track { quads: vec![], route: vec![], route_grid: HashMap::new(), walls: vec![(wall, true)], wall_grid: grid, clearance: None };
         assert_eq!(track.walled([-100.0, 0.0, 0.0], [100.0, 0.0, 0.0]), Some(true));
         assert_eq!(track.walled([-100.0, 2000.0, 0.0], [100.0, 2000.0, 0.0]), None);
         assert_eq!(track.walled([-100.0, 0.0, 900.0], [100.0, 0.0, 900.0]), None);

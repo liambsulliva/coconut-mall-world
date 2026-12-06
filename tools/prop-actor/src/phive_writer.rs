@@ -20,10 +20,19 @@ const MAX_TRI_SPAN: f64 = 90.0;
 /// Maximum 8-bit quantized coordinate inside `hknpAabb8TreeNode` (leaves margin below `0xFF`).
 const AABB8_MAX: i32 = 251;
 
+pub const RAIL_TOP_TAG: u16 = 8;
+/// A rail top over or beside a boost floor: the rail top's metal road with the dash pad's boost.
+pub const RAIL_BOOST_TAG: u16 = 9;
+
+/// Whether `tag` is a rail's road top, boosting or not.
+pub fn is_rail_top(tag: u16) -> bool {
+    matches!(tag, RAIL_TOP_TAG | RAIL_BOOST_TAG)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CollisionTri {
     pub v: [[f64; 3]; 3],
-    /// Material index in Phive `sec[1]` / `sec[2]`: 0 = road, 1 = off-road, 2 = unridable wall, 3 = boost, 4 = pole, 5 = ridable wall, 6 = rescue.
+    /// Material index in Phive `sec[1]` / `sec[2]`: 0 = road, 1 = off-road, 2 = unridable wall, 3 = boost, 4 = pole, 5 = ridable wall, 6 = rescue, 7 = trampoline, 8 = metal rail top, 9 = metal rail top that boosts.
     pub tag: u16,
 }
 
@@ -404,7 +413,7 @@ fn build_top_level_tree(boxes: &[Aabb]) -> Vec<SimdNode> {
 }
 
 /// Grow the donor's material rows `mats` and their collision filters `filters` (Phive sections 1
-/// and 2, 16 bytes a row) from road, off-road and wall to the seven tags `CollisionTri` uses.
+/// and 2, 16 bytes a row) from road, off-road and wall to the tags `CollisionTri` uses.
 /// Fails unless every tag ends up with its material, so a donor laid out another way can't drop a
 /// row without anyone noticing.
 fn add_materials(mats: &mut Vec<u8>, filters: &mut Vec<u8>) -> Result<()> {
@@ -436,9 +445,27 @@ fn add_materials(mats: &mut Vec<u8>, filters: &mut Vec<u8>) -> Result<()> {
         mats.extend(row("0f000000080000000000000000000000"));
         filters.extend(row("ffffffffffffffffffffffffffffffff"));
     }
+    // Tag 7 is type 0x13, Trampoline, which the tops of shipped bounce pads, mushrooms and clouds
+    // use, with JumpFloor000's sub-material: an actor running `game::Obj_Trampoline_Controller`,
+    // as the course part does, bounces a kart that lands on it.
+    if mats.len() == 112 && filters.len() == 112 {
+        mats.extend(row("13000000020000000000000000000000"));
+        filters.extend(row("ffffffffffffffffffffffffffffffff"));
+    }
+    // Toad's Factory pipes and the Coaster spiral use Road with the metal sub-material.
+    if mats.len() == 128 && filters.len() == 128 {
+        mats.extend(row("040000000d0000000000000000000000"));
+        filters.extend(row("ffffffffffffffffffffffffffffffff"));
+    }
+    // A rail top that boosts keeps the pipes' metal road row and takes the dash flag (0x0100 at byte
+    // 8) of tag 3, the dash pad's row.
+    if mats.len() == 144 && filters.len() == 144 {
+        mats.extend(row("040000000d0000000001000000000000"));
+        filters.extend(row("ffffffffffffffffffffffffffffffff"));
+    }
     let types: Vec<u8> = mats.chunks(16).map(|r| r[0]).collect();
-    if types.len() != 7 || types[2..] != [0x0a, 0x04, 0x1e, 0x0a, 0x0f] || filters.len() != mats.len() {
-        return Err(format!("donor material rows end up as types {types:02x?}, not the 7 collision tags").into());
+    if types.len() != 10 || types[2..] != [0x0a, 0x04, 0x1e, 0x0a, 0x0f, 0x13, 0x04, 0x04] || filters.len() != mats.len() {
+        return Err(format!("donor material rows end up as types {types:02x?}, not the 10 collision tags").into());
     }
     Ok(())
 }
@@ -681,7 +708,13 @@ mod tests {
         let mut filters = hex_rows(&["ffffff1f00000000ffffff0700000000"; 3]);
         add_materials(&mut mats, &mut filters).unwrap();
         let rows: Vec<&[u8]> = mats.chunks(16).collect();
-        assert_eq!(rows.len(), 7);
+        assert_eq!(rows.len(), 10);
+        assert_eq!(rows[RAIL_TOP_TAG as usize], hex_rows(&["040000000d0000000000000000000000"]));
+        // The boosting rail top is the rail top with the dash pad's boost flag.
+        assert_eq!(rows[RAIL_BOOST_TAG as usize], hex_rows(&["040000000d0000000001000000000000"]));
+        assert_eq!(rows[RAIL_BOOST_TAG as usize][8..12], rows[3][8..12]);
+        assert_eq!(&filters[144..160], &[0xff; 16]);
+        assert_eq!(&filters[128..144], &[0xff; 16]);
         // Tag 2 is Wall with WallRideOff, never Fall, which calls Lakitu mid-air.
         assert_eq!(rows[2], hex_rows(&["0a000000050000008000000000000000"]));
         assert_eq!(rows[3], hex_rows(&["04000000000000000001000000000000"]));
@@ -690,6 +723,7 @@ mod tests {
         assert_eq!(&filters[64..80], hex_rows(&["fefff71f00000000ffffffffffffffff"]));
         assert_eq!(rows[5], hex_rows(&["0a000000050000000000000000000000"]));
         assert_eq!(rows[6], hex_rows(&["0f000000080000000000000000000000"]));
+        assert_eq!(rows[7], hex_rows(&["13000000020000000000000000000000"]));
         // A donor with another number of rows gets no pole row, so it fails instead.
         let mut mats = hex_rows(&["04000000040000000000000000000000"; 2]);
         let mut filters = hex_rows(&["ffffff1f00000000ffffff0700000000"; 2]);

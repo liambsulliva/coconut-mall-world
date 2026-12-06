@@ -203,6 +203,14 @@ fn str_at(d: &[u8], o: usize) -> String {
     String::from_utf8_lossy(&d[o + 2..o + 2 + n]).into_owned()
 }
 
+/// The names in a `_DIC`, in entry order.
+fn dict_names(d: &[u8], o: usize) -> Vec<String> {
+    if o == 0 {
+        return vec![];
+    }
+    (1..=u32_at(d, o + 4) as usize).map(|i| str_at(d, u64_at(d, o + 8 + 16 * i + 8) as usize)).collect()
+}
+
 #[derive(Clone)]
 enum Cloned {
     Str(String),
@@ -228,6 +236,20 @@ pub struct Donor {
     /// Shader parameters to overwrite in copies of a donor material: material name to
     /// (byte offset in its parameter block, value).
     pub params: HashMap<String, Vec<(usize, f32)>>,
+    /// String render info to overwrite in copies of a donor material: material name to (render
+    /// info name, value), such as ("gsys_dynamic_depth_shadow", "0").
+    pub render_infos: HashMap<String, Vec<(String, String)>>,
+    /// GPU motion for every vertex of the model built from this donor.
+    pub motion: Option<Motion>,
+}
+
+/// GPU motion: the vertex shader moves each vertex by the bone its `_c4` names, at the weight in
+/// `_c5`, reading the bone transforms from the motion texture the actor's model info plays. The
+/// model takes the bone names and rest poses from `rig`'s `Vp_Motion_*` user data, so the motion
+/// must be one made for `rig`. The donor's materials must enable GPU motion.
+pub struct Motion {
+    pub rig: Box<Donor>,
+    pub bone: u8,
 }
 
 impl Donor {
@@ -261,7 +283,7 @@ impl Donor {
         let fmat = u64_at(&d, fmdl + 0x38) as usize;
         let count = u16_at(&d, fmdl + 0x6C) as usize;
         let materials = (0..count).map(|i| fmat + 0xB0 * i).map(|o| (str_at(&d, u64_at(&d, o + 8) as usize), o)).collect();
-        Ok(Donor { d, ptrs, targets, pool, sec0_end, materials, extra: vec![], params: HashMap::new() })
+        Ok(Donor { d, ptrs, targets, pool, sec0_end, materials, extra: vec![], params: HashMap::new(), render_infos: HashMap::new(), motion: None })
     }
 
     pub fn load(path: &std::path::Path) -> Result<Self> {
@@ -282,6 +304,40 @@ impl Donor {
         let off = u64_at(&o.d, o.materials[name] + 0x38) as usize;
         let n = u32_at(&o.d, off + 4) as usize;
         (1..=n).map(|i| str_at(&o.d, u64_at(&o.d, off + 8 + 16 * i + 8) as usize)).collect()
+    }
+
+    /// A shader option of the material, such as `drive_billboard_type`; a boolean option reads
+    /// "0" or "1". None where its model's ShaderAssign has no such option.
+    pub fn option(&self, material: &str, name: &str) -> Option<String> {
+        let o = self.owner(material)?;
+        let d = &o.d;
+        let assign = u64_at(d, u64_at(d, 0x28) as usize + 0x48) as usize;
+        let j = dict_names(d, u64_at(d, assign + 0x40) as usize).iter().position(|n| n == name)?;
+        let info = u64_at(d, o.materials[material] + 0x10) as usize;
+        let bools = d[info + 0x46] as usize;
+        Some(if j < bools {
+            let bits = u64_at(d, info + 0x28) as usize;
+            ((u32_at(d, bits + 4 * (j / 32)) >> (j % 32)) & 1).to_string()
+        } else {
+            str_at(d, u64_at(d, u64_at(d, info + 0x30) as usize + 8 * (j - bools)) as usize)
+        })
+    }
+
+    /// A string render info value of the material, such as `gsys_render_state_mode`, or None
+    /// where the material leaves it unset.
+    pub fn render_info(&self, material: &str, name: &str) -> Option<String> {
+        let o = self.owner(material)?;
+        let d = &o.d;
+        let assign = u64_at(d, u64_at(d, 0x28) as usize + 0x48) as usize;
+        let k = dict_names(d, u64_at(d, assign + 0x18) as usize).iter().position(|n| n == name)?;
+        let m = o.materials[material];
+        let (vals, counts, offs) = (u64_at(d, m + 0x40) as usize, u64_at(d, m + 0x48) as usize, u64_at(d, m + 0x50) as usize);
+        // Each render info's type: 2 is a string.
+        let types = u64_at(d, assign + 0x10) as usize;
+        if vals == 0 || counts == 0 || offs == 0 || d[types + 16 * k + 8] != 2 || u16_at(d, counts + 4 * k) == 0 {
+            return None;
+        }
+        Some(str_at(d, u64_at(d, vals + u16_at(d, offs + 2 * k) as usize) as usize))
     }
 
     /// The material's texture names, in sampler order.
@@ -340,6 +396,20 @@ impl Donor {
         }
     }
 
+    /// A copy of this model's user data: the array (FMDL +0x50), its dictionary (+0x58) and the
+    /// count (+0x70), or `None` when it has none.
+    fn model_user_data(&self, b: &mut Builder) -> Option<(usize, usize, u16)> {
+        let fmdl = u64_at(&self.d, 0x28) as usize;
+        let n = u16_at(&self.d, fmdl + 0x70);
+        let (arr, dict) = (u64_at(&self.d, fmdl + 0x50) as usize, u64_at(&self.d, fmdl + 0x58) as usize);
+        if n == 0 || arr == 0 || dict == 0 {
+            return None;
+        }
+        let mut memo = HashMap::new();
+        let (Cloned::Off(arr), Cloned::Off(dict)) = (self.clone_block(b, arr, &mut memo), self.clone_block(b, dict, &mut memo)) else { return None };
+        Some((arr, dict, n))
+    }
+
     /// The model-level ShaderAssign (FMDL +0x48), which every material's ShaderInfo shares.
     fn shared_assign(&self, b: &mut Builder) -> (usize, usize) {
         if let Some(a) = b.assign {
@@ -384,6 +454,23 @@ impl Donor {
                 put(&mut b.buf, block + off, &v.to_le_bytes());
             }
         }
+        // Each copy has its own render info values (FMAT +0x40, each name's slot at +0x50), whose
+        // strings are queued for the pool; an override swaps the queued string.
+        if let Some(over) = self.render_infos.get(&part.material).or_else(|| self.render_infos.get(donor)) {
+            let keys = dict_names(&owner.d, u64_at(&owner.d, owner_assign + 0x18) as usize);
+            let types = u64_at(&owner.d, owner_assign + 0x10) as usize;
+            let (vals, offs) = (u64_at(&b.buf, fmat_off + 0x40) as usize, u64_at(&b.buf, fmat_off + 0x50) as usize);
+            for (name, value) in over {
+                let k = keys.iter().position(|n| n == name).ok_or_else(|| format!("{donor} has no render info {name}"))?;
+                if owner.d[types + 16 * k + 8] != 2 {
+                    return Err(format!("render info {name} of {donor} is not a string"));
+                }
+                let site = vals + u16_at(&b.buf, offs + 2 * k) as usize;
+                let queued = b.str_fixups.iter_mut().find(|(o, _)| *o == site).ok_or_else(|| format!("{donor} leaves render info {name} unset"))?;
+                queued.1 = value.clone();
+                b.intern(value);
+            }
+        }
         put_u16(&mut b.buf, fmat_off + 0xA0, index);
         Ok(())
     }
@@ -421,6 +508,20 @@ fn bounds(positions: &[[f64; 3]]) -> ([f64; 3], [f64; 3], f64) {
 /// vertex: position R32G32B32_FLOAT, normal and tangent R10G10B10A2_SNORM, two R16G16_FLOAT UVs.
 const ATTRS: [(&str, u32, u16); 5] = [("_p0", 0x1805, 0), ("_n0", 0x0E02, 12), ("_t0", 0x0E02, 16), ("_u0", 0x1205, 20), ("_u1", 0x1205, 24)];
 const STRIDE: usize = 28;
+/// The same with GPU motion, 36 bytes a vertex as the DK elevator's: the bone index
+/// (R8G8B8A8_UINT `_c4`) and its weight (R8G8B8A8_UNORM `_c5`) after the tangent.
+const MOTION_ATTRS: [(&str, u32, u16); 7] =
+    [("_p0", 0x1805, 0), ("_n0", 0x0E02, 12), ("_t0", 0x0E02, 16), ("_c4", 0x0B03, 20), ("_c5", 0x0B01, 24), ("_u0", 0x1205, 28), ("_u1", 0x1205, 32)];
+const MOTION_STRIDE: usize = 36;
+
+/// The vertex attributes and stride of a model with GPU motion or without.
+fn layout(motion: bool) -> (&'static [(&'static str, u32, u16)], usize) {
+    if motion {
+        (&MOTION_ATTRS, MOTION_STRIDE)
+    } else {
+        (&ATTRS, STRIDE)
+    }
+}
 const LODS: usize = 4;
 
 /// The full BFRES file.
@@ -486,6 +587,7 @@ pub fn build(file_name: &str, model_name: &str, parts: &[Part], donor: &Donor) -
     }
     gpu.resize(align_up(gpu.len(), 8), 0);
     let idx_total = gpu.len();
+    let (attrs, stride) = layout(donor.motion.is_some());
     for (idx, part) in parts.iter().enumerate() {
         let nverts = part.positions.len();
         let ninds = part.indices.len();
@@ -504,29 +606,32 @@ pub fn build(file_name: &str, model_name: &str, parts: &[Part], donor: &Donor) -
             }
             gpu.extend(snorm_10_10_10_2(nx, ny, nz, 0.0).to_le_bytes());
             gpu.extend(snorm_10_10_10_2(tx, ty, tz, 1.0).to_le_bytes());
+            if let Some(m) = &donor.motion {
+                gpu.extend([m.bone, 0, 0, 0, 255, 0, 0, 0]);
+            }
             for h in [half(u), half(vv), half(u1), half(v1)] {
                 gpu.extend(h.to_le_bytes());
             }
         }
-        let vtx_size = nverts * STRIDE;
+        let vtx_size = nverts * stride;
         let idx_fmt = if nverts > 65535 { 2 } else { 1 };
 
         // FVTX
         let fvtx = fvtx_arr + idx * 0x58;
-        let attr_arr = b.reserve(ATTRS.len() * 0x10, 8);
-        let attr_dict = b.dict(&ATTRS.map(|a| a.0))?;
+        let attr_arr = b.reserve(attrs.len() * 0x10, 8);
+        let attr_dict = b.dict(&attrs.iter().map(|a| a.0).collect::<Vec<_>>())?;
         let buf_size = b.reserve(0x10, 8);
         let buf_stride = b.reserve(0x10, 8);
         let gfx_buffer = b.reserve(0x48, 8);
         let user_buffer = b.reserve(0x08, 8);
-        for (i, (name, fmt, off)) in ATTRS.into_iter().enumerate() {
+        for (i, &(name, fmt, off)) in attrs.iter().enumerate() {
             let ao = attr_arr + i * 0x10;
             b.fix_str(ao, name);
             put_u32(&mut b.buf, ao + 8, fmt);
             put_u16(&mut b.buf, ao + 12, off);
         }
         put_u32(&mut b.buf, buf_size, vtx_size as u32);
-        put_u32(&mut b.buf, buf_stride, STRIDE as u32);
+        put_u32(&mut b.buf, buf_stride, stride as u32);
         put(&mut b.buf, fvtx, b"FVTX");
         b.write_ptr(fvtx + 0x08, attr_arr);
         b.write_ptr(fvtx + 0x10, attr_dict);
@@ -536,7 +641,7 @@ pub fn build(file_name: &str, model_name: &str, parts: &[Part], donor: &Donor) -
         b.write_ptr(fvtx + 0x30, buf_size);
         b.write_ptr(fvtx + 0x38, buf_stride);
         put_u32(&mut b.buf, fvtx + 0x48, vtx_rel as u32);
-        b.buf[fvtx + 0x4C] = ATTRS.len() as u8;
+        b.buf[fvtx + 0x4C] = attrs.len() as u8;
         b.buf[fvtx + 0x4D] = 1; // one buffer
         put_u16(&mut b.buf, fvtx + 0x4E, idx as u16);
         put_u32(&mut b.buf, fvtx + 0x50, nverts as u32);
@@ -605,6 +710,11 @@ pub fn build(file_name: &str, model_name: &str, parts: &[Part], donor: &Donor) -
     b.write_ptr(fmdl + 0x48, assign);
     for (i, v) in [n, n, n, 1].into_iter().enumerate() {
         put_u16(&mut b.buf, fmdl + 0x68 + 2 * i, v as u16);
+    }
+    if let Some((arr, dict, count)) = donor.motion.as_ref().and_then(|m| m.rig.model_user_data(&mut b)) {
+        b.write_ptr(fmdl + 0x50, arr);
+        b.write_ptr(fmdl + 0x58, dict);
+        put_u16(&mut b.buf, fmdl + 0x70, count);
     }
 
     let (pool, sec0_end) = b.string_pool();
@@ -688,6 +798,20 @@ mod tests {
         for b in 0..0x7C00u16 {
             let x = mkwtrack::bfres::half(b) as f64;
             assert_eq!(half(x), b, "{b:#x}");
+        }
+    }
+
+    #[test]
+    fn motion_layout_packs_bone_and_weight_after_the_tangent() {
+        for motion in [false, true] {
+            let (attrs, stride) = layout(motion);
+            let names: Vec<&str> = attrs.iter().map(|a| a.0).collect();
+            assert_eq!(names.contains(&"_c4"), motion);
+            // Every attribute starts where the one before it ends: 12-byte position, 4-byte rest.
+            for w in attrs.windows(2) {
+                assert_eq!(w[1].2, w[0].2 + if w[0].0 == "_p0" { 12 } else { 4 }, "{names:?}");
+            }
+            assert_eq!(attrs.last().unwrap().2 as usize + 4, stride);
         }
     }
 

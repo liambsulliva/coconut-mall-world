@@ -181,6 +181,8 @@ impl Catalog {
 
     /// Read the catalog from the cache in `cache_dir`, or build it (about 7 s) and cache it.
     pub fn load(romfs: &Path, cache_dir: &Path, progress: &dyn Fn(&str)) -> Result<Catalog> {
+        static LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::fs::create_dir_all(cache_dir).path_context(cache_dir)?;
         let cache = cache_dir.join("catalog.json");
         let stamp = stamp(romfs);

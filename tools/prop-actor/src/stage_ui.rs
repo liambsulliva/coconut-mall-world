@@ -1,7 +1,7 @@
 //! The course's menu art and name, written over those of the course it replaces: the world map
 //! diorama and its shadow, the popup photo, and the course name in every language.
 //!
-//! The diorama comes from two square images in the same frame: the board on a white background
+//! The diorama comes from two images in the same frame: the board on a white background
 //! and its shadow, white on black. The board is cut off its background and fitted the way the
 //! shipped dioramas sit in `MapStage` (400x400) and `MapStageSelect` (384x420); the shadow
 //! becomes `MapStageSh` (200x200), white with the shadow in alpha, at half the `MapStage` scale
