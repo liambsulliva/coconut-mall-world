@@ -25,6 +25,7 @@ mod minimap;
 mod offtrack;
 mod phive_writer;
 mod rails;
+mod reach;
 mod resdic;
 mod sarc;
 mod sign;
@@ -1620,6 +1621,8 @@ fn strip_and_relocate_race(a: &Args, document: &mut Document, catalog: &Catalog)
     if let Some(g) = &grind {
         place_wrenches(document, catalog, &g.wrenches)?;
         println!("strip-race: placed {} wrenches on the grind rails", g.wrenches.len());
+        place_pickups(document, catalog, &g.pickups)?;
+        println!("strip-race: placed {} item boxes and coins over the halfpipes", g.pickups.len());
     }
 
     // 6. Place Mario Kart World dash panels (`CmnObj_DashBoard000_C_00`) at every Wii `ef_dushBoard` pad.
@@ -1767,6 +1770,17 @@ fn place_wrenches(document: &mut Document, catalog: &Catalog, wrenches: &[([f64;
         let slot = document.actors_mut().iter_mut().find(|x| x.u64_of("Hash") == Some(h)).ok_or("added wrench not found")?;
         slot.insert("Translate", Byml::floats(&pos.to_array()));
         slot.insert("Rotate", Byml::floats(rot));
+    }
+    Ok(())
+}
+
+/// The item boxes and coins over the halfpipes, each the shipped actor at its world position.
+fn place_pickups(document: &mut Document, catalog: &Catalog, pickups: &[(&str, [f64; 3])]) -> Result<()> {
+    for &(name, at) in pickups {
+        let pos = Vec3::from(at.map(|v| v as f32));
+        let h = document.add_actor(catalog, name, pos, 0.0).ok_or_else(|| format!("{name} missing from catalog"))?;
+        let slot = document.actors_mut().iter_mut().find(|x| x.u64_of("Hash") == Some(h)).ok_or("added pickup not found")?;
+        slot.insert("Translate", Byml::floats(&pos.to_array()));
     }
     Ok(())
 }

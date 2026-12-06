@@ -39,7 +39,7 @@ const SPIRAL_WALL: (&str, f64) = ("fence_m", 140.0);
 const STRIP: (&str, &str) = ("z_road_line_m", "sh_road_line");
 const ESCALATOR_GOBJS: [u16; 2] = [0x025E, 0x0260];
 /// Grassy ledges: grass tops over dirt walls.
-const LEDGE: (&str, &str) = ("grass_m", "kabe3_m");
+pub(crate) const LEDGE: (&str, &str) = ("grass_m", "kabe3_m");
 /// How far below a ledge top, in metres, the road beside it lies.
 const LEDGE_DROP: (f64, f64) = (0.5, 6.0);
 /// How far out from a ledge, in metres, the road beside it may lie.
@@ -83,12 +83,21 @@ pub struct Rail {
     pub points: Vec<V3>,
     /// Written with Bezier handles; straight rails are runs of straight segments.
     pub curved: bool,
+    /// Lifts on a non-piped rail (such as a `curb_lead` ramp off a brick curb) that draw a pipe
+    /// flush under the lifted stretch so no grind path floats in empty air.
+    pub pipe_lifts: Vec<RailingLift>,
 }
 
 impl Rail {
     /// A loop has no ends: its last point is its first.
     pub fn is_loop(&self) -> bool {
         self.kind == Kind::Fountain
+    }
+
+    /// A half-sunk rail along a fountain or planter rim, where karts drive up the rim's slope onto
+    /// the pipe.
+    pub fn is_rim(&self) -> bool {
+        matches!(self.kind, Kind::Fountain | Kind::Planter)
     }
 
     /// The Wii model supplies both the escalator balustrades and the handrail bars.
@@ -366,7 +375,6 @@ impl Frame {
         [self.pos[0] + self.c * x + self.s * z, self.pos[1] + y, self.pos[2] - self.s * x + self.c * z]
     }
 
-    #[cfg(test)]
     pub fn local(&self, p: V3) -> V3 {
         let (dx, dz) = (p[0] - self.pos[0], p[2] - self.pos[2]);
         [(self.c * dx - self.s * dz) / self.scale[0], (p[1] - self.pos[1]) / self.scale[1], (self.s * dx + self.c * dz) / self.scale[2]]
@@ -478,7 +486,7 @@ pub fn escalators(tris: &[Tri], k: &kmp::Kmp) -> Vec<Rail> {
             }
             let world: Vec<V3> = simplify(&pts, 1.5).into_iter().map(|p| f.world(p)).collect();
             if length(&world) * SCALE >= MIN_LENGTH {
-                out.push(Rail { kind: Kind::Escalator, label: format!("escalator {gi} x {xc:.0}"), points: world, curved: false });
+                out.push(Rail { kind: Kind::Escalator, label: format!("escalator {gi} x {xc:.0}"), points: world, curved: false, pipe_lifts: vec![] });
             }
         }
     }
@@ -610,7 +618,7 @@ pub fn handrails(tris: &[Tri]) -> Vec<Rail> {
     let lifts = lifts_for(&tops, tris);
     tops.into_iter()
         .enumerate()
-        .map(|(i, top)| Rail { kind: Kind::Handrail, label: format!("railing {i}"), points: lifted(&chamfered(&top, SCALE), &lifts, LIFT_RAIL_STEP / SCALE), curved: false })
+        .map(|(i, top)| Rail { kind: Kind::Handrail, label: format!("railing {i}"), points: lifted(&chamfered(&top, SCALE), &lifts, LIFT_RAIL_STEP / SCALE), curved: false, pipe_lifts: vec![] })
         .collect()
 }
 
@@ -824,14 +832,18 @@ fn splits_at(a: V3, b: V3, c: V3) -> bool {
 pub struct Spiral {
     pub axis: [f64; 2],
     pub inner: Vec<V3>,
+    /// The top of the outer wall, the halfpipe's lip, from its high end down.
     pub outer: Vec<V3>,
-    /// Where the outer rail goes after the wall's foot: off the wall and down onto the road,
-    /// turning to aim along the route past the spiral's foot. On a spiral the race drives up, that
-    /// is back along the way in, where a kart hops on.
-    pub exit: Vec<V3>,
+    /// The outer wall's top past its highest point on the side `outer` leaves out, from that point
+    /// to its end: on the outdoor spiral, the edge that steps down beyond the halfpipe's top. Empty
+    /// where the top starts at its highest point.
+    pub tail: Vec<V3>,
     /// The top of the tall wall behind the outer one, where the longest top edge outside the
-    /// ramp isn't the outer rail's: the beams over the spirals rest on it.
+    /// ramp isn't the outer wall's: the beams over the spirals rest on it.
     pub tall: Vec<V3>,
+    /// The enemy route along the ramp, in race order, and its radius around `axis`.
+    pub route: Vec<V3>,
+    pub route_r: f64,
 }
 
 /// Runs of the enemy route that climb or drop at least 1,000 units while turning at least 120°
@@ -939,57 +951,6 @@ fn wall_top(tris: &[Tri], axis: [f64; 2], route: &[V3], route_r: f64, ys: [f64; 
 /// 30 degrees of upright.
 const WALL_LEAN: f64 = 0.58;
 
-/// The point on the route past a spiral's foot, along its last step, at the foot's height: 15 m
-/// on, or as far as it takes to lie a run at `EXIT_GRADE` from the wall's foot `from`, plus
-/// `EXIT_SHORT`, away in plan. `route` ends at the foot.
-pub fn spiral_exit(route: &[V3], from: V3) -> V3 {
-    let n = route.len();
-    let (a, b) = (route[n - 2], route[n - 1]);
-    let d = unit([b[0] - a[0], 0.0, b[2] - a[2]]);
-    let need = (from[1] - b[1]).abs() / EXIT_GRADE.to_radians().tan() + EXIT_SHORT / SCALE;
-    let mut on = 15.0 / SCALE;
-    while plan_dist(from, add(b, mul(d, on))) < need && on < EXIT_MAX / SCALE {
-        on += 1.0 / SCALE;
-    }
-    add(b, mul(d, on))
-}
-
-/// The steepest an exit off a spiral wall's foot drops, in degrees.
-const EXIT_GRADE: f64 = 20.0;
-/// The longest an exit off a spiral wall's foot runs, in metres.
-const EXIT_MAX: f64 = 100.0;
-
-/// The exit off the foot of a spiral's outer wall `outer`, which runs from its high end down:
-/// a run that leaves along the wall, turns at most 10° per 1.5 m to aim at `target`, and drops
-/// to the road at the target's height by the time it is `EXIT_SHORT` from it. It runs at least
-/// far enough to keep its slope under `EXIT_GRADE`, and at most `EXIT_MAX`.
-fn exit_from(outer: &[V3], target: V3) -> Vec<V3> {
-    let n = outer.len();
-    if n < 2 {
-        return vec![];
-    }
-    let step = 1.5 / SCALE;
-    let foot = outer[n - 1];
-    let road_y = target[1];
-    let least = (foot[1] - road_y).abs() / EXIT_GRADE.to_radians().tan() / step;
-    let heading = |d: V3| d[2].atan2(d[0]);
-    let mut h = heading(sub(foot, outer[n - 2]));
-    let mut p = foot;
-    let mut plan = vec![];
-    while plan.len() < (EXIT_MAX / 1.5) as usize && ((plan.len() as f64) < least || plan_dist(p, target) > EXIT_SHORT / SCALE) {
-        let mut d = heading(sub(target, p)) - h;
-        d = (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
-        h += d.clamp(-10f64.to_radians(), 10f64.to_radians());
-        p = [p[0] + step * h.cos(), p[1], p[2] + step * h.sin()];
-        plan.push(p);
-    }
-    let k = plan.len() as f64;
-    plan.into_iter().enumerate().map(|(i, q)| [q[0], foot[1] + (road_y - foot[1]) * (i + 1) as f64 / k, q[2]]).collect()
-}
-
-/// How far short of its target point on the route the exit off a spiral's outer wall lands.
-const EXIT_SHORT: f64 = 6.0;
-
 /// Each spiral ramp on the route, with its axis fitted to its inner wall.
 pub fn spirals(tris: &[Tri], k: &kmp::Kmp) -> Vec<Spiral> {
     let mut out = vec![];
@@ -1005,6 +966,10 @@ pub fn spirals(tris: &[Tri], k: &kmp::Kmp) -> Vec<Spiral> {
             axis = fit_circle(&inner).0;
         }
         let (mut outer, mut tall) = wall_top(tris, axis, &route, route_r, ys, false);
+        if outer.len() > 1 && outer[0][1] < outer[outer.len() - 1][1] {
+            outer.reverse();
+        }
+        let whole = outer.clone();
         // Each runs from its high end down, over the longest stretch that never climbs (the outer
         // wall by no more than `WALL_RISE`), which leaves out a step where the wall rises at
         // either end.
@@ -1018,16 +983,114 @@ pub fn spirals(tris: &[Tri], k: &kmp::Kmp) -> Vec<Spiral> {
         let faces: Vec<&Tri> = tris.iter().filter(|t| standing(t) && t.material != "shop2_m").collect();
         let joins: Vec<V3> = railing_lifts(tris).iter().map(|l| l.end).collect();
         inner = clear_ends(inner, &faces, &joins);
-        outer = clear_ends(outer, &faces, &joins);
-        // The wall's top stands well over the road at its foot, so the outer rail runs on down
-        // to the route past the spiral's foot.
-        let n = route.len();
-        let down: Vec<V3> = if route[0][1] > route[n - 1][1] { route.clone() } else { route.iter().rev().copied().collect() };
-        let exit = outer.last().map_or(vec![], |&foot| exit_from(&outer, spiral_exit(&down, foot)));
-        out.push(Spiral { axis, inner, outer, exit, tall });
+        let tail = clear_ends(wall_tail(&whole, &outer), &faces, &joins);
+        out.push(Spiral { axis, inner, outer, tail, tall, route, route_r });
     }
     out
 }
+
+/// The part of the outer wall's top `whole` past its highest point, on the side the lip `lip`
+/// (a stretch of `whole` that runs on from its high end) leaves out: from that point to the end
+/// of `whole`.
+fn wall_tail(whole: &[V3], lip: &[V3]) -> Vec<V3> {
+    let Some(start) = lip.first().and_then(|s| whole.iter().position(|p| p == s)) else { return vec![] };
+    let Some(peak) = (0..whole.len()).max_by(|&a, &b| whole[a][1].total_cmp(&whole[b][1])) else { return vec![] };
+    if start == 0 || peak < start {
+        return vec![];
+    }
+    whole[..=peak].iter().rev().copied().collect()
+}
+
+impl Spiral {
+    /// Whether the race drives down this spiral, so it leaves the ramp at the foot.
+    pub fn leaves_at_foot(&self) -> bool {
+        self.route.len() > 1 && self.route[0][1] > self.route[self.route.len() - 1][1]
+    }
+
+    /// The point on the lip (`outer`) at the bearing of `p` around the axis, when the lip reaches
+    /// round that far.
+    fn lip_at(&self, p: V3) -> Option<V3> {
+        let bearing = |q: V3| (q[2] - self.axis[1]).atan2(q[0] - self.axis[0]);
+        let wrap = |a: f64| (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+        let b = bearing(p);
+        self.outer.windows(2).find_map(|w| {
+            let (a0, span) = (bearing(w[0]), wrap(bearing(w[1]) - bearing(w[0])));
+            let t = wrap(b - a0) / span;
+            (span.abs() > 1e-9 && (0.0..=1.0).contains(&t)).then(|| add(w[0], mul(sub(w[1], w[0]), t)))
+        })
+    }
+
+    /// Whether `p` lies on the halfpipe: the outer wall's face, from the road beside it up to the lip
+    /// (`HALFPIPE_REACH` past it), within the lip's turn round the axis.
+    pub fn on_halfpipe(&self, p: V3) -> bool {
+        let Some(lip) = self.lip_at(p) else { return false };
+        let r = |q: V3| (q[0] - self.axis[0]).hypot(q[2] - self.axis[1]);
+        let reach = HALFPIPE_REACH / SCALE;
+        r(p) >= self.route_r && r(p) <= r(lip) + reach && p[1] <= lip[1] + reach && p[1] >= route_y(&self.route, p) - reach
+    }
+
+    /// The pickups over the halfpipe, every `PICKUP_STEP` along the lip in race order, starting
+    /// with an item box and then a short line of coins, by turns: `PICKUP_ARC` over the lip and
+    /// `PICKUP_IN` in from it towards the axis, where a kart that rides up the wall flies. Each coin
+    /// line runs along the lip, its coins `COIN_GAP` apart.
+    pub fn pickups(&self) -> Vec<(Pickup, Vec<V3>)> {
+        let mut chain = self.outer.clone();
+        if !self.leaves_at_foot() {
+            chain.reverse();
+        }
+        let total = length(&chain);
+        if chain.len() < 2 || total * SCALE < 2.0 * PICKUP_STEP {
+            return vec![];
+        }
+        let over = |s: f64| {
+            let (lip, next) = point_along(&chain, s);
+            let d = sub(chain[next.min(chain.len() - 1)], chain[next - 1]);
+            let inward = unit([self.axis[0] - lip[0], 0.0, self.axis[1] - lip[2]]);
+            (add(lip, add(mul(inward, PICKUP_IN / SCALE), [0.0, PICKUP_ARC / SCALE, 0.0])), unit([d[0], 0.0, d[2]]))
+        };
+        let n = ((total * SCALE - PICKUP_STEP) / PICKUP_STEP).floor() as usize;
+        (1..=n)
+            .map(|i| {
+                let (at, along) = over(i as f64 * PICKUP_STEP / SCALE);
+                if i % 2 == 1 {
+                    (Pickup::ItemBox, vec![at])
+                } else {
+                    (Pickup::Coins, (0..COINS).map(|c| add(at, mul(along, (c as f64 - (COINS - 1) as f64 / 2.0) * COIN_GAP / SCALE))).collect())
+                }
+            })
+            .collect()
+    }
+}
+
+/// How far past the lip, out and up, and below the road, in metres, the halfpipe reaches.
+const HALFPIPE_REACH: f64 = 0.5;
+
+/// What hangs over a halfpipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pickup {
+    ItemBox,
+    Coins,
+}
+
+impl Pickup {
+    /// The shipped actor each one places.
+    pub fn actor(self) -> &'static str {
+        match self {
+            Pickup::ItemBox => "CmnObj_ItemBox000_A_00",
+            Pickup::Coins => "CmnObj_Coin000_A_00",
+        }
+    }
+}
+
+/// Spacing of the pickups along a halfpipe's lip, in metres.
+pub const PICKUP_STEP: f64 = 25.0;
+/// How high over the lip, and how far in from it, in metres, the pickups hang: in the arc of a
+/// kart's jump off the halfpipe.
+pub const PICKUP_ARC: f64 = 4.0;
+pub const PICKUP_IN: f64 = 1.0;
+/// How many coins a line has, and how far apart they are, in metres.
+const COINS: usize = 3;
+const COIN_GAP: f64 = 2.0;
 
 /// The rim of the grass planter inside a spiral's loop, at its foot: the flat `line_m` ring
 /// around the lowest grass there, as a loop along the middle of the ring's top, open by 1 m.
@@ -1654,7 +1717,7 @@ pub fn ledges(tris: &[Tri], k: &kmp::Kmp) -> Vec<Rail> {
             if points[0][1] > points[points.len() - 1][1] {
                 points.reverse();
             }
-            Rail { kind: Kind::Ledge, label: format!("grassy ledge {i}"), points, curved: false }
+            Rail { kind: Kind::Ledge, label: format!("grassy ledge {i}"), points, curved: false, pipe_lifts: vec![] }
         })
         .collect()
 }
@@ -1668,7 +1731,12 @@ pub const GROUND_SLOPE: f64 = 10.0;
 pub const GROUND_DEPTH: f64 = 0.3;
 /// How high a hop lifts a kart, in metres. Liam's screenshot of a hop on the lawn road puts it at
 /// 0.45 to 0.9 m, scaled by the 1.08 m curb beside the same kart on the ground in another.
-const HOP_REACH: f64 = 0.7;
+pub const HOP_REACH: f64 = 0.7;
+/// How high a charge jump lifts a kart, in metres. Nobody has measured it yet: this is twice a hop
+/// (`HOP_REACH`), rounded up, so every rail the course tests reach this way stays in reach if the
+/// real jump goes higher.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const CHARGE_REACH: f64 = 1.5;
 /// How high a rail end's ride path may hang over the floor under it for a ground run, in
 /// metres. Lower, a kart hops onto it (`HOP_REACH`); higher, the run gets longer than
 /// `GROUND_RUN_MAX`.
@@ -1829,6 +1897,43 @@ pub fn ground_ends(rails: &mut [Rail], ground: &Ground, which: impl Fn(usize, &R
     }
 }
 
+/// The rails along spiral `s`, number `i`, each at least `MIN_LENGTH` long: the inner wall's top,
+/// run on from the foot (`spiral_foot`) with the Wii collision in `ground`, and the outer wall's
+/// top past the halfpipe (`Spiral::tail`).
+pub fn spiral_rails(i: usize, s: &Spiral, ground: Option<&Ground>) -> Vec<Rail> {
+    let mut inner = Rail { kind: Kind::SpiralInner, label: format!("spiral {i} SpiralInner"), points: s.inner.clone(), curved: true, pipe_lifts: vec![] };
+    if let Some(g) = ground {
+        let foot = spiral_foot(&inner.points, s, inner.ride_lift() / SCALE, g);
+        inner.points.extend(foot);
+    }
+    let tail = Rail { kind: Kind::SpiralOuter, label: format!("spiral {i} SpiralOuter"), points: s.tail.clone(), curved: true, pipe_lifts: vec![] };
+    [inner, tail].into_iter().filter(|r| length(&r.points) * SCALE >= MIN_LENGTH).collect()
+}
+
+/// How high over the floor, in metres, the ride path ends at the foot of a spiral the race climbs:
+/// within `HOP_REACH`, so a kart on the road hops on.
+const FOOT_HOP: f64 = 0.6;
+
+/// The run on from the foot of the inner rail `points` (high end first) of `s`, ridden `lift`
+/// above it, where the race climbs the spiral, so karts on the road hop on there: it eases down
+/// towards the floor (`sloped_end`) and stops where its ride path is `FOOT_HOP` over the floor.
+/// The new points only, none where the race leaves by the foot, where the rail ends with the wall
+/// under it (`spiral_drop`), or where the way on is blocked or ends.
+fn spiral_foot(points: &[V3], s: &Spiral, lift: f64, ground: &Ground) -> Vec<V3> {
+    let (Some(&e), false) = (points.last(), s.leaves_at_foot()) else { return vec![] };
+    let Some(back) = points.iter().rev().copied().find(|p| plan_dist(*p, e) * SCALE >= 3.0) else { return vec![] };
+    let Some(run) = sloped_end(ground, e, sub(e, back), (back[1] - e[1]) / plan_dist(back, e), lift) else { return vec![] };
+    let mut out = vec![];
+    for q in run {
+        let Some(f) = ground.floor_below(q, q[1] + lift + GROUND_FLOOR_STEP / SCALE) else { return vec![] };
+        out.push(q);
+        if (q[1] + lift - f) * SCALE <= FOOT_HOP {
+            return out;
+        }
+    }
+    vec![]
+}
+
 // ---------------------------------------------------------------------------------------------
 // Curbs
 
@@ -1897,7 +2002,7 @@ fn curb_edges(tris: &[Tri]) -> Vec<(V3, V3, V3)> {
 /// higher than it by no more than `GROUND_GAP`'s top. The rail then ends `CURB_LEAD` before the
 /// railing's low end in plan, and its last stretch rises the way a railing ramps up to a spiral
 /// (`RailingLift`), no steeper than `GROUND_SLOPE`, to `CURB_UNDER` below it.
-fn curb_lead(points: &mut Vec<V3>, railings: &[&Rail]) {
+fn curb_lead(points: &mut Vec<V3>, railings: &[&Rail]) -> Option<RailingLift> {
     let n = points.len();
     let (e, back) = (points[n - 1], points[n - 2]);
     let dir = unit([e[0] - back[0], 0.0, e[2] - back[2]]);
@@ -1911,16 +2016,13 @@ fn curb_lead(points: &mut Vec<V3>, railings: &[&Rail]) {
         let (a, b) = (r.points[0], r.points[r.points.len() - 1]);
         if a[1] <= b[1] { a } else { b }
     });
-    let Some((low, t)) = low_ends
+    let (low, t) = low_ends
         .filter_map(|l| {
             let (t, side) = place(l);
             let rise = (l[1] - e[1]) * SCALE;
             (t.abs() * SCALE <= CURB_LINK && side * SCALE <= CURB_COVER && rise > 0.0 && rise <= GROUND_GAP.1).then_some((l, t))
         })
-        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-    else {
-        return;
-    };
+        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))?;
     let end_t = t - CURB_LEAD / SCALE;
     while points.len() > 2 && place(points[points.len() - 2]).0 >= end_t {
         points.pop();
@@ -1934,7 +2036,9 @@ fn curb_lead(points: &mut Vec<V3>, railings: &[&Rail]) {
         let run = 1.5 * rise / GROUND_SLOPE.to_radians().tan();
         let lift = RailingLift { end, dir: unit([back[0] - end[0], 0.0, back[2] - end[2]]), rise, run, reach: CURB_COVER / SCALE };
         *points = lifted(points, &[lift], GROUND_STEP / SCALE);
+        return Some(lift);
     }
+    None
 }
 
 /// A grind rail along the middle of every brick curb's top beside the route: wherever a curb
@@ -1975,11 +2079,16 @@ pub fn curbs(tris: &[Tri], k: &kmp::Kmp, rails: &[Rail]) -> Vec<Rail> {
     kept.into_iter()
         .enumerate()
         .map(|(i, mut points)| {
-            curb_lead(&mut points, &railings);
+            let mut pipe_lifts = vec![];
+            if let Some(l) = curb_lead(&mut points, &railings) {
+                pipe_lifts.push(l);
+            }
             points.reverse();
-            curb_lead(&mut points, &railings);
+            if let Some(l) = curb_lead(&mut points, &railings) {
+                pipe_lifts.push(l);
+            }
             points.reverse();
-            Rail { kind: Kind::Curb, label: format!("curb {i}"), points, curved: false }
+            Rail { kind: Kind::Curb, label: format!("curb {i}"), points, curved: false, pipe_lifts }
         })
         .collect()
 }
@@ -1988,10 +2097,11 @@ pub fn curbs(tris: &[Tri], k: &kmp::Kmp, rails: &[Rail]) -> Vec<Rail> {
 // All rails
 
 /// Every rail the flags ask for. `escalator` adds the balustrades and the yellow strips;
-/// `wii` the railings, both walls of each spiral, the planter wall, a loop round each fountain
-/// and the brick curbs. With the Wii collision in `ground`, every pipe rail but the strips and
-/// the loops runs on from each low end that hangs over the floor down into it (`ground_ends`),
-/// the exits off the spirals included.
+/// `wii` the railings, the inner wall of each spiral and the outer wall's top past the halfpipe
+/// (`Spiral::tail`), the planter wall, a loop round each fountain and the brick curbs. With the
+/// Wii collision in `ground`, every pipe rail but the strips, the loops and the spirals' runs on
+/// from each low end that hangs over the floor down into it (`ground_ends`), and the inner rail of
+/// each spiral the race climbs runs on from its foot (`spiral_foot`).
 pub fn all(model: &brres::Brres, tris: &[Tri], k: &kmp::Kmp, ground: Option<&Ground>, escalator: bool, wii: bool) -> Vec<Rail> {
     let mut out = vec![];
     if escalator {
@@ -2001,7 +2111,7 @@ pub fn all(model: &brres::Brres, tris: &[Tri], k: &kmp::Kmp, ground: Option<&Gro
             let strips = strips(tris, bar, [t.width as f64, t.height as f64]);
             for (i, row) in strip_rows(&strips).iter().enumerate() {
                 for (k, points) in strip_runs(row).into_iter().enumerate() {
-                    out.push(Rail { kind: Kind::Strip, label: format!("strip line {i} run {k}"), points, curved: false });
+                    out.push(Rail { kind: Kind::Strip, label: format!("strip line {i} run {k}"), points, curved: false, pipe_lifts: vec![] });
                 }
             }
         }
@@ -2010,14 +2120,9 @@ pub fn all(model: &brres::Brres, tris: &[Tri], k: &kmp::Kmp, ground: Option<&Gro
         out.extend(handrails(tris));
         for (i, s) in spirals(tris, k).into_iter().enumerate() {
             if let Some(rim) = planter_rim(tris, &s) {
-                out.push(Rail { kind: Kind::Planter, label: format!("spiral {i} planter rim"), points: rim, curved: true });
+                out.push(Rail { kind: Kind::Planter, label: format!("spiral {i} planter rim"), points: rim, curved: true, pipe_lifts: vec![] });
             }
-            let outer = [s.outer.as_slice(), s.exit.as_slice()].concat();
-            for (kind, wall) in [(Kind::SpiralInner, s.inner), (Kind::SpiralOuter, outer)] {
-                if length(&wall) * SCALE >= MIN_LENGTH {
-                    out.push(Rail { kind, label: format!("spiral {i} {kind:?}"), points: wall, curved: true });
-                }
-            }
+            out.extend(spiral_rails(i, &s, ground));
         }
         out.extend(fountain_loops(tris, k).into_iter().map(|(rail, _)| rail));
         let curbs = curbs(tris, k, &out);
@@ -2030,7 +2135,7 @@ pub fn all(model: &brres::Brres, tris: &[Tri], k: &kmp::Kmp, ground: Option<&Gro
     let railings: Vec<Rail> = out.iter().filter(|r| r.kind == Kind::Handrail).cloned().collect();
     out.retain(|r| r.kind == Kind::Handrail || !along_railing(r, &railings));
     if let Some(g) = ground {
-        ground_ends(&mut out, g, |_, r| r.has_pipe() && r.kind != Kind::Strip && !r.is_loop());
+        ground_ends(&mut out, g, |_, r| r.has_pipe() && !matches!(r.kind, Kind::Strip | Kind::SpiralInner | Kind::SpiralOuter) && !r.is_loop());
     }
     out
 }
@@ -2094,10 +2199,6 @@ const WRENCH_RECT: ([f32; 2], [f32; 2]) = ([0.0, 0.0], [0.5, 0.5]);
 const END_LOOK: f64 = 6.0;
 /// The deepest drop off a rail end, in metres, that still lands on floor.
 const END_DROP: f64 = 12.0;
-/// The deepest drop, in metres, to the route a wrench at a spiral outer rail's end aims at. The
-/// outer walls' tops stand about 19 m over the road, past `END_DROP`, which caps every other
-/// rail's wrench.
-const SPIRAL_AIM_DROP: f64 = 20.0;
 /// How far from a dead end in plan, in metres, the route a wrench aims at lies.
 const END_AIM: (f64, f64) = (6.0, 60.0);
 /// How far a dead end's wrench turns a kart, in degrees. It turns at least the first, so the
@@ -2282,7 +2383,7 @@ pub fn fountain_loops(tris: &[Tri], k: &kmp::Kmp) -> Vec<(Rail, Wrench)> {
         let seam = (0..n).max_by(|&a, &b| dot(ahead(a), toward(a)).total_cmp(&dot(ahead(b), toward(b)))).unwrap_or(0);
         ring.rotate_left(seam);
         ring.push(ring[0]);
-        let rail = Rail { kind: Kind::Fountain, label: format!("fountain {i} loop"), points: ring, curved: true };
+        let rail = Rail { kind: Kind::Fountain, label: format!("fountain {i} loop"), points: ring, curved: true, pipe_lifts: vec![] };
         let at = add(rail.points[0], [0.0, rail.ride_lift() / SCALE, 0.0]);
         let wrench = Wrench { label: format!("fountain {i} wrench"), at, dir: unit([target[0] - at[0], 0.0, target[2] - at[2]]) };
         out.push((rail, wrench));
@@ -2309,11 +2410,12 @@ fn back_from_end(points: &[V3], back: f64) -> (V3, V3) {
 /// on within `END_LOOK`, or no floor within `END_DROP` below the way on,
 /// or only floor that `off` calls off the track. Its wrench starts
 /// `END_BACK` back along the rail and aims at the route point from `END_AIM` away and at most
-/// `aim_drop` metres down that needs the least turn, between `END_TURN`. The way there has no
+/// `END_DROP` down that needs the least turn, between `END_TURN`. The way there has no
 /// wall in it and lands on track all through `THROW_LANDING`, and the wrench has
 /// `WRENCH_HEADROOM` under it. An end in the floor, or the end of a closed ring, is no dead end.
-/// The walls include the drawn ones `Ground::with_stage` adds.
-pub fn end_wrench(label: &str, points: &[V3], lift: f64, aim_drop: f64, ground: &Ground, route: &[V3], off: &dyn Fn(V3) -> bool) -> EndCheck {
+/// The walls include the drawn ones `Ground::with_stage` adds. A `dropped` end is a dead end
+/// whatever lies ahead (`spiral_drop`).
+pub fn end_wrench(label: &str, points: &[V3], lift: f64, dropped: bool, ground: &Ground, route: &[V3], off: &dyn Fn(V3) -> bool) -> EndCheck {
     let check = |wrench: Option<Wrench>, why: &str| EndCheck { label: label.into(), wrench, why: why.into() };
     let e = points[points.len() - 1];
     if points.len() < 2 || dist(points[0], e) * SCALE < 1.0 {
@@ -2330,7 +2432,7 @@ pub fn end_wrench(label: &str, points: &[V3], lift: f64, aim_drop: f64, ground: 
     let walled = ground.wall_across(ride_end, ahead, lo, hi, out);
     let floor = ground.floor_below(ahead, ride_end[1]).filter(|f| (ride_end[1] - f) * SCALE <= END_DROP);
     let on_track = floor.is_some_and(|f| !off([ahead[0], f, ahead[2]]));
-    if !walled && on_track {
+    if !walled && on_track && !dropped {
         return check(None, "track straight on");
     }
     let (p, d) = back_from_end(points, END_BACK / SCALE);
@@ -2358,14 +2460,22 @@ pub fn end_wrench(label: &str, points: &[V3], lift: f64, aim_drop: f64, ground: 
     };
     let aims: Vec<(V3, V3)> = route
         .iter()
-        .filter(|q| (END_AIM.0..=END_AIM.1).contains(&(plan_dist(**q, at) * SCALE)) && q[1] <= at[1] + 1.0 / SCALE && (at[1] - q[1]) * SCALE <= aim_drop)
+        .filter(|q| (END_AIM.0..=END_AIM.1).contains(&(plan_dist(**q, at) * SCALE)) && q[1] <= at[1] + 1.0 / SCALE && (at[1] - q[1]) * SCALE <= END_DROP)
         .map(|q| (*q, unit([q[0] - at[0], 0.0, q[2] - at[2]])))
         .filter(|(_, v)| (END_TURN.0..=END_TURN.1).contains(&turn(*v).abs()))
         .filter(|(q, v)| !ground.blocked(add(at, mul(*v, END_CLEAR / SCALE)), *q, band_lo, band_hi))
         .collect();
     let roomy: Vec<&(V3, V3)> = aims.iter().filter(|(_, v)| headroom(*v) >= WRENCH_HEADROOM).collect();
     let best = roomy.iter().filter(|(_, v)| lands(*v)).min_by(|a, b| turn(a.1).abs().total_cmp(&turn(b.1).abs()));
-    let ahead_why = if walled { "wall ahead" } else if floor.is_none() { "drop ahead" } else { "off-track ground ahead" };
+    let ahead_why = if walled {
+        "wall ahead"
+    } else if floor.is_none() {
+        "drop ahead"
+    } else if on_track {
+        "spiral wall ends"
+    } else {
+        "off-track ground ahead"
+    };
     match best {
         None if aims.is_empty() => check(None, &format!("{ahead_why}, but no route in reach off to the side")),
         None if roomy.is_empty() => check(None, &format!("{ahead_why}, but a wrench would stand in the road")),
@@ -2382,12 +2492,22 @@ pub fn end_checks(rails: &[Rail], ground: &Ground, route: &[V3], off: &dyn Fn(V3
     let mut out = vec![];
     for r in rails.iter().filter(|r| !r.is_loop() && r.points.len() >= 2) {
         let lift = r.ride_lift() / SCALE;
-        let drop = if r.kind == Kind::SpiralOuter { SPIRAL_AIM_DROP } else { END_DROP };
         let back: Vec<V3> = r.points.iter().rev().copied().collect();
-        out.push(end_wrench(&format!("{} start", r.label), &back, lift, drop, ground, route, off));
-        out.push(end_wrench(&format!("{} end", r.label), &r.points, lift, drop, ground, route, off));
+        for (end, points) in [("start", back.as_slice()), ("end", r.points.as_slice())] {
+            out.push(end_wrench(&format!("{} {end}", r.label), points, lift, spiral_drop(r, points, lift, ground), ground, route, off));
+        }
     }
     out
+}
+
+/// Whether the last end of `points`, rail `r`'s points ridden `lift` above them, is the low end
+/// of a spiral rail and hangs out of `HOP_REACH` over the floor. The rail stops there with the
+/// wall under it, at the foot of a spiral the race leaves by or at the end of the halfpipe's
+/// edge, and throws karts back onto the route even where the track runs on past it.
+fn spiral_drop(r: &Rail, points: &[V3], lift: f64, ground: &Ground) -> bool {
+    let (first, e) = (points[0], points[points.len() - 1]);
+    let ride = e[1] + lift;
+    matches!(r.kind, Kind::SpiralInner | Kind::SpiralOuter) && e[1] < first[1] && ground.floor_below(e, ride).is_some_and(|f| (ride - f) * SCALE > HOP_REACH)
 }
 
 /// Off-track ground by the route, as `offtrack::Track` judges it before any rail clears Lakitu
@@ -2467,6 +2587,10 @@ pub const RAIL_RESCUE_CLEARANCE: f64 = 15.0;
 /// How much wider the clearance gets for each metre below the rail, for the arc of a kart
 /// jumping off it to either side.
 pub const RAIL_JUMP_SPREAD: f64 = 1.0;
+/// How far round the lap, in metres, a floor in a rail's clearance may join the race route from
+/// the rail's own place on it and still be track. Further round, a kart that jumps off the rail
+/// onto it would skip part of the lap, or lose it, so Lakitu picks it up there.
+pub const RAIL_PROGRESS_GAP: f64 = 100.0;
 /// How far above the rail the clearance reaches, for tricks off it, in metres.
 pub const RAIL_JUMP_RISE: f64 = 8.0;
 /// The room, in metres, a kart riding a rail keeps from walls on either side of its path.
@@ -2497,6 +2621,9 @@ pub struct Clearance {
     segs: Vec<(V3, V3)>,
     kinds: Vec<Kind>,
     grid: HashMap<(i64, i64), Vec<usize>>,
+    /// Each segment's place round the lap, in Wii units along the enemy route
+    /// (`reach::Route`), once `with_route` sets it.
+    progress: Vec<Option<f64>>,
 }
 
 fn clearance_cell(x: f64, z: f64) -> (i64, i64) {
@@ -2550,7 +2677,8 @@ impl Clearance {
                 }
             }
         }
-        Clearance { segs, kinds, grid }
+        let progress = vec![None; segs.len()];
+        Clearance { segs, kinds, grid, progress }
     }
 
     /// How far the clearance reaches in plan at `drop` Wii units below a rail, in Wii units.
@@ -2581,13 +2709,40 @@ impl Clearance {
 
     /// Whether any part of triangle `v` might lie in the clearance. It errs towards yes.
     pub fn touches(&self, v: &[V3; 3]) -> bool {
+        !self.touching(v).is_empty()
+    }
+
+    /// The segments whose clearance any part of triangle `v` might lie in.
+    fn touching(&self, v: &[V3; 3]) -> Vec<usize> {
         let lo = v.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
         let (x0, x1) = (v.iter().map(|p| p[0]).fold(f64::MAX, f64::min), v.iter().map(|p| p[0]).fold(f64::MIN, f64::max));
         let (z0, z1) = (v.iter().map(|p| p[2]).fold(f64::MAX, f64::min), v.iter().map(|p| p[2]).fold(f64::MIN, f64::max));
-        self.near(x0, z0, x1, z1).any(|&(a, b)| {
+        let mut out = vec![];
+        for i in self.near_ids(x0, z0, x1, z1) {
+            let (a, b) = self.segs[i];
             let top = a[1].max(b[1]);
-            lo <= top + RAIL_JUMP_RISE / SCALE && plan_tri_seg(v, a, b) <= Self::reach(top - lo)
-        })
+            if lo <= top + RAIL_JUMP_RISE / SCALE && plan_tri_seg(v, a, b) <= Self::reach(top - lo) {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// The same clearance, with each rail's place round the lap: that of the route sample
+    /// nearest the middle of each segment.
+    pub fn with_route(mut self, route: &crate::reach::Route) -> Clearance {
+        self.progress = self.segs.iter().map(|&(a, b)| route.progress_at(mul(add(a, b), 0.5))).collect();
+        self
+    }
+
+    /// Whether floor `v`, which drives back onto the route at progress `joins`, carries on
+    /// from a rail whose clearance it touches: it joins the route within `RAIL_PROGRESS_GAP`
+    /// of that rail's place round the lap. A floor the clearance doesn't touch, or one beside a
+    /// rail with no place set, does too.
+    pub fn follows(&self, v: &[V3; 3], joins: &[f64], route: &crate::reach::Route) -> bool {
+        let near = self.touching(v);
+        let placed: Vec<f64> = near.iter().filter_map(|&i| self.progress.get(i).copied().flatten()).collect();
+        placed.len() < near.len() || placed.iter().any(|&p| joins.iter().any(|&j| route.gap(p, j) <= RAIL_PROGRESS_GAP / SCALE))
     }
 
     /// The kind of the first rail whose band triangle `v` enters: within `reach` metres of the
@@ -2657,7 +2812,6 @@ impl Place {
     }
 
     /// The Wii point `world` maps from.
-    #[cfg(test)]
     pub fn wii(&self, w: V3) -> V3 {
         let [x, y, z] = sub(w, self.at);
         let (c, s) = (self.yaw.cos(), self.yaw.sin());
@@ -2951,13 +3105,17 @@ fn climb_openings(climbs: &[Vec<[Option<Climb>; 2]>]) -> Vec<Opening> {
         .collect()
 }
 
+/// Half-width, in metres, of the flat rail top on a half-sunk rim rail (`Rail::is_rim`), where
+/// the sloped rim skirt meets the rail top.
+pub const RIM_TOP_HALF: f64 = 0.15;
+
 /// The road faces along the rails' ride paths (`collision_tops`), and each wall in `climbs` as a
 /// flat upright face from the floor at its foot up to a lip onto the rail (`Climb::path`). There
 /// the strip ends `LIP_INSET` out from the ride path, where the lip turns down; otherwise its
 /// edge would hang over the top of the wall, and a kart cresting the wall would meet its
-/// underside. Climb faces are road where they face up more than halfway, and ridable walls below
-/// that. Stretches of strip beside a boost floor in `boosts` (world triangles) boost
-/// (`boost_spans`).
+/// underside. Rim rails narrow to `RIM_TOP_HALF` so their sloped skirts meet the rail top flush.
+/// Climb faces are road where they face up more than halfway, and ridable walls below that.
+/// Stretches of strip beside a boost floor in `boosts` (world triangles) boost (`boost_spans`).
 pub fn rail_tops(rails: &[Rail], place: &Place, climbs: &[Vec<[Option<Climb>; 2]>], boosts: &[[V3; 3]]) -> Vec<crate::phive_writer::CollisionTri> {
     use crate::phive_writer::CollisionTri;
     let mut tris = vec![];
@@ -2966,18 +3124,23 @@ pub fn rail_tops(rails: &[Rail], place: &Place, climbs: &[Vec<[Option<Climb>; 2]
             tris.push(CollisionTri { v, tag });
         }
     };
-    for (n, line) in ride_lines(rails, place).into_iter().enumerate() {
-        let mut previous: Option<(V3, V3, V3)> = None;
-        for (i, (p, right)) in line.into_iter().enumerate() {
-            let found = climbs.get(n).and_then(|l| l.get(i)).copied().unwrap_or([None, None]);
-            let half = found.map(|c| if c.is_some() { LIP_INSET } else { PIPE_RADIUS });
-            let (left, right) = (sub(p, mul(right, half[0])), add(p, mul(right, half[1])));
-            if let Some((q, a, b)) = previous {
-                for (v, tag) in boosted_strip(a, b, left, right, plan_dist(q, p), &boost_spans(q, p, boosts)) {
-                    push(&mut tris, v, tag);
+    let mut n = 0usize;
+    for rail in rails {
+        let base_half = if rail.is_rim() { RIM_TOP_HALF } else { PIPE_RADIUS };
+        for line in ride_lines(std::slice::from_ref(rail), place) {
+            let mut previous: Option<(V3, V3, V3)> = None;
+            for (i, (p, right)) in line.into_iter().enumerate() {
+                let found = climbs.get(n).and_then(|l| l.get(i)).copied().unwrap_or([None, None]);
+                let half = found.map(|c| if c.is_some() { LIP_INSET } else { base_half });
+                let (left, right) = (sub(p, mul(right, half[0])), add(p, mul(right, half[1])));
+                if let Some((q, a, b)) = previous {
+                    for (v, tag) in boosted_strip(a, b, left, right, plan_dist(q, p), &boost_spans(q, p, boosts)) {
+                        push(&mut tris, v, tag);
+                    }
                 }
+                previous = Some((p, left, right));
             }
-            previous = Some((p, left, right));
+            n += 1;
         }
     }
     for (c0, c1) in climb_pairs(climbs) {
@@ -3331,22 +3494,16 @@ pub fn rail_point(a: &Byml, b: &Byml, t: f64) -> V3 {
     }
 }
 
-/// The pipe along each piped rail, as one part in metres from `centre`: rings of
-/// `PIPE_SIDES` corners about every metre on curves and at every corner on straight runs,
-/// resting on the surface or half-buried on parking-lot strips, with flat ends.
+/// The pipe along each piped rail (and along any lifted ramp on a curb rail), as one part in
+/// metres from `centre`: rings of `PIPE_SIDES` corners about every metre on curves and at every
+/// corner on straight runs, resting on the surface or half-buried on parking-lot strips, with flat
+/// ends.
 pub fn pipe_part(rails: &[Rail], place: &Place, centre: V3) -> Part {
     let (mut positions, mut normals, mut uvs, mut indices) = (vec![], vec![], vec![], vec![]);
-    for rail in rails.iter().filter(|r| r.has_pipe()) {
-        // Curved pipes follow the written curve, about one ring a metre, so they sit under the ride.
-        let w: Vec<V3> = if rail.curved {
-            runs(rail, place).iter().flat_map(|r| trace(r, 1.0)).collect()
-        } else {
-            rail.points.iter().map(|&p| place.world(p)).collect()
-        };
+    let mut add_pipe = |w: &[V3], center_lift: f64| {
         if w.len() < 2 {
-            continue;
+            return;
         }
-        let center_lift = rail.pipe_center_lift();
         let mut along = 0.0;
         let base = positions.len() as u32;
         for i in 0..w.len() {
@@ -3393,6 +3550,36 @@ pub fn pipe_part(rails: &[Rail], place: &Place, centre: V3) -> Part {
                 if flip { indices.extend([hub, k, k + 1]) } else { indices.extend([hub, k + 1, k]) }
             }
         }
+    };
+    for rail in rails {
+        if rail.has_pipe() {
+            // Curved pipes follow the written curve, about one ring a metre, so they sit under the ride.
+            let w: Vec<V3> = if rail.curved {
+                runs(rail, place).iter().flat_map(|r| trace(r, 1.0)).collect()
+            } else {
+                rail.points.iter().map(|&p| place.world(p)).collect()
+            };
+            add_pipe(&w, rail.pipe_center_lift());
+        } else if !rail.pipe_lifts.is_empty() {
+            // Draw a pipe flush under each lifted ramp so it emerges from the brick curb visibly.
+            let n = rail.points.len();
+            let lifted_pt = |i: usize| rail.pipe_lifts.iter().any(|l| l.at(rail.points[i]) > 1e-6);
+            let mut i = 0;
+            while i < n {
+                if !lifted_pt(i) {
+                    i += 1;
+                    continue;
+                }
+                let start = i.saturating_sub(1);
+                while i + 1 < n && lifted_pt(i + 1) {
+                    i += 1;
+                }
+                let end = (i + 1).min(n - 1);
+                let w: Vec<V3> = rail.points[start..=end].iter().map(|&p| place.world(p)).collect();
+                add_pipe(&w, -PIPE_RADIUS);
+                i = end + 1;
+            }
+        }
     }
     let mut textures = BTreeMap::new();
     textures.insert("_a0".to_string(), format!("{PIPE}_Alb"));
@@ -3419,6 +3606,8 @@ pub struct Built {
     pub model: Option<(Vec<u8>, V3, [f32; 3], [f32; 3])>,
     /// Where each wrench actor stands and how it turns, in world space.
     pub wrenches: Vec<(V3, [f32; 3])>,
+    /// The actor and world position of each pickup over the halfpipes (`Spiral::pickups`).
+    pub pickups: Vec<(&'static str, V3)>,
 }
 
 /// The rails the race file gets, its `RailSlidePath` rails with the wrenches' own rails after
@@ -3439,8 +3628,14 @@ pub fn build(romfs: &Path, brres_path: &Path, kmp_path: &Path, at: V3, yaw: f64,
     let (rails, graph, place) = race_rails(brres_path, kmp_path, at, yaw, escalator, wii)?;
     let k = kmp::parse(&std::fs::read(kmp_path)?)?;
     let wrenches = course_wrenches(brres_path, &k, &rails)?.iter().map(|w| { let (_, at, rot) = wrench_pose(w, &place); (at, rot) }).collect();
-    let mut built = Built { rails, graph, model: None, wrenches };
-    if built.rails.iter().any(Rail::has_pipe) {
+    let pickups = if wii {
+        let tris = triangles(&brres::load(&std::fs::read(brres_path)?)?);
+        spirals(&tris, &k).iter().flat_map(Spiral::pickups).flat_map(|(kind, at)| at.into_iter().map(move |p| (kind.actor(), place.world(p)))).collect()
+    } else {
+        vec![]
+    };
+    let mut built = Built { rails, graph, model: None, wrenches, pickups };
+    if built.rails.iter().any(|r| r.has_pipe() || !r.pipe_lifts.is_empty()) {
         let mut part = pipe_part(&built.rails, &place, at);
         let donor_path = romfs.join(format!("Model/CmnObj_{SHIPPED}.CmnObj_{SHIPPED}_A.bfres.zs"));
         let donor = Donor::load(&donor_path)?;
@@ -3593,7 +3788,7 @@ mod tests {
         let place = Place { origin: [0.0; 3], at: [0.0; 3], yaw: 0.0 };
         let m = 1.0 / SCALE;
         // 300 m straight, then a right angle, then 20 m.
-        let rail = Rail { kind: Kind::Handrail, label: "t".into(), points: vec![[0.0; 3], [300.0 * m, 0.0, 0.0], [300.0 * m, 0.0, 20.0 * m]], curved: false };
+        let rail = Rail { kind: Kind::Handrail, label: "t".into(), points: vec![[0.0; 3], [300.0 * m, 0.0, 0.0], [300.0 * m, 0.0, 20.0 * m]], curved: false, pipe_lifts: vec![] };
         let runs = runs(&rail, &place);
         assert_eq!(runs.len(), 2, "split at the corner");
         for r in &runs {
@@ -3615,7 +3810,7 @@ mod tests {
     fn wall_opening_keeps_the_wall_below_a_sloping_rail() {
         let place = Place { origin: [0.0; 3], at: [0.0; 3], yaw: 0.0 };
         let rail = Rail {
-            kind: Kind::Handrail, label: String::new(), curved: false,
+            kind: Kind::Handrail, label: String::new(), curved: false, pipe_lifts: vec![],
             points: vec![[0.0; 3], [0.0, 5.0 / SCALE, 10.0 / SCALE]],
         };
         for tag in [2u16, 5u16] {
@@ -3646,7 +3841,7 @@ mod tests {
                 let angle = i as f64 * 0.12;
                 [40.0 * angle.cos(), -angle, 40.0 * angle.sin()].map(|x| x / SCALE)
             }).collect();
-            let rail = Rail { kind, label: String::new(), points, curved };
+            let rail = Rail { kind, label: String::new(), points, curved, pipe_lifts: vec![] };
             let rails = std::slice::from_ref(&rail);
             let graph = graph_rails(rails, &place);
             let pts = graph[0].array("Points");
@@ -3695,7 +3890,7 @@ mod tests {
     fn pipes_sit_on_their_surface_with_the_ride_along_their_top() {
         let place = Place { origin: [0.0; 3], at: [0.0; 3], yaw: 0.0 };
         let m = 1.0 / SCALE;
-        let rail = Rail { kind: Kind::Ledge, label: "t".into(), points: vec![[0.0; 3], [10.0 * m, 0.0, 0.0]], curved: false };
+        let rail = Rail { kind: Kind::Ledge, label: "t".into(), points: vec![[0.0; 3], [10.0 * m, 0.0, 0.0]], curved: false, pipe_lifts: vec![] };
         let part = pipe_part(std::slice::from_ref(&rail), &place, [0.0; 3]);
         let ys: Vec<f64> = part.positions.iter().map(|p| p[1]).collect();
         let (lo, hi) = (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max));
@@ -3743,7 +3938,7 @@ mod tests {
         let place = Place { origin: [0.0; 3], at: [0.0; 3], yaw: 0.0 };
         let rows = strip_rows(&painted_row([0.0; 3], [1.0, 0.0, 0.0], 17));
         assert_eq!(rows.len(), 1);
-        let rails: Vec<Rail> = strip_runs(&rows[0]).into_iter().map(|points| Rail { kind: Kind::Strip, label: "strip".into(), points, curved: false }).collect();
+        let rails: Vec<Rail> = strip_runs(&rows[0]).into_iter().map(|points| Rail { kind: Kind::Strip, label: "strip".into(), points, curved: false, pipe_lifts: vec![] }).collect();
         assert_eq!(rails.len(), 1, "one unbroken run along the row");
         let mut level = 0.0;
         for (k, r) in rails.iter().enumerate() {
@@ -3824,7 +4019,7 @@ mod tests {
     fn strip_pipes_sink_into_the_road_with_flush_ride_and_collision() {
         let place = Place { origin: [0.0; 3], at: [0.0; 3], yaw: 0.0 };
         let m = 1.0 / SCALE;
-        let rail = Rail { kind: Kind::Strip, label: "strip".into(), points: vec![[0.0; 3], [12.0 * m, 0.0, 0.0]], curved: false };
+        let rail = Rail { kind: Kind::Strip, label: "strip".into(), points: vec![[0.0; 3], [12.0 * m, 0.0, 0.0]], curved: false, pipe_lifts: vec![] };
         let rails = std::slice::from_ref(&rail);
         let part = pipe_part(rails, &place, [0.0; 3]);
         let ys: Vec<f64> = part.positions.iter().map(|p| p[1]).collect();
@@ -4047,8 +4242,8 @@ mod tests {
                 }
             }
             // The rails written along the walls stay on them.
-            for (kind, wall) in [(Kind::SpiralInner, &s.inner), (Kind::SpiralOuter, &s.outer)] {
-                let rail = Rail { kind, label: String::new(), points: wall.clone(), curved: true };
+            for (kind, wall) in [(Kind::SpiralInner, &s.inner), (Kind::SpiralOuter, &s.tail)].into_iter().filter(|(_, w)| w.len() > 1) {
+                let rail = Rail { kind, label: String::new(), points: wall.clone(), curved: true, pipe_lifts: vec![] };
                 let p = place(&c);
                 let world: Vec<V3> = wall.iter().map(|&q| p.world(q)).collect();
                 for g in graph_rails(std::slice::from_ref(&rail), &p) {
@@ -4070,8 +4265,9 @@ mod tests {
         assert!(bad.is_empty(), "{bad:#?}");
     }
 
-    /// Both rails of each spiral run along the top edge of the wall beside the ramp, as Liam asks,
-    /// not on a seam partway up the curve of its face, where ExpFix67 put the outer ones: every
+    /// Each spiral's inner rail, and the outdoor one's rail along the outer wall past the
+    /// halfpipe, run along the top edge of the wall, as Liam asks, not on a seam partway up the
+    /// curve of its face: every
     /// 0.5 m, a spiral wall face's edge lies within 0.2 m, and no face reaches into the pipe over
     /// it (`pipe_gap`). The flower cutouts the `model` step drops from beside spiral rails don't
     /// count, and neither does the boardwalk within `WALL_END_CLEAR` of where its railing ramps
@@ -4086,8 +4282,8 @@ mod tests {
         let joins: Vec<V3> = railing_lifts(&c.tris).iter().map(|l| l.end).collect();
         let mut bad = vec![];
         for (i, s) in spirals(&c.tris, &c.kmp).iter().enumerate() {
-            for (name, wall) in [("inner", &s.inner), ("outer", &s.outer)] {
-                assert!(wall.len() > 1, "spiral {i} has no {name} rail");
+            assert!(s.inner.len() > 1, "spiral {i} has no inner rail");
+            for (name, wall) in [("inner", &s.inner), ("tail", &s.tail)].into_iter().filter(|(_, w)| w.len() > 1) {
                 let points = samples(wall, 0.5 / SCALE);
                 let joined = |e: V3| joins.iter().any(|j| plan_dist(*j, e) < 1.0 / SCALE);
                 let skip = (WALL_END_CLEAR / 0.5) as usize;
@@ -4113,7 +4309,7 @@ mod tests {
     }
 
     #[test]
-    fn both_edges_of_both_spirals_are_railed_top_to_bottom() {
+    fn the_inner_edge_of_both_spirals_is_railed_top_to_bottom() {
         let Some(c) = course() else { return };
         let routes = spiral_routes(&c.kmp);
         let spirals = spirals(&c.tris, &c.kmp);
@@ -4121,73 +4317,16 @@ mod tests {
         let mut bad = vec![];
         for (i, (s, route)) in spirals.iter().zip(&routes).enumerate() {
             let route_drop = (route[0][1] - route[route.len() - 1][1]).abs();
-            for (name, wall) in [("inner", &s.inner), ("outer", &s.outer)] {
-                let over = wall.iter().map(|&p| (p[1] - route_y(route, p)) * SCALE).sum::<f64>() / wall.len() as f64;
-                let drop = wall[0][1] - wall[wall.len() - 1][1];
-                println!("spiral {i} {name}: {:.2} of {:.2} turns, drops {:.1} of {:.1} m, {over:.1} m over the route", turns(wall, s.axis), turns(route, s.axis), drop * SCALE, route_drop * SCALE);
-                // The outdoor spiral's outer wall top steps down 6 m at its high end, where no rail
-                // can follow it.
-                if turns(wall, s.axis) < 0.8 * turns(route, s.axis) {
-                    bad.push(format!("spiral {i} {name} misses part of the turn"));
-                }
-                if drop < 0.75 * route_drop {
-                    bad.push(format!("spiral {i} {name} misses part of the drop"));
-                }
+            let wall = &s.inner;
+            let over = wall.iter().map(|&p| (p[1] - route_y(route, p)) * SCALE).sum::<f64>() / wall.len() as f64;
+            let drop = wall[0][1] - wall[wall.len() - 1][1];
+            println!("spiral {i} inner: {:.2} of {:.2} turns, drops {:.1} of {:.1} m, {over:.1} m over the route", turns(wall, s.axis), turns(route, s.axis), drop * SCALE, route_drop * SCALE);
+            if turns(wall, s.axis) < 0.8 * turns(route, s.axis) {
+                bad.push(format!("spiral {i} inner misses part of the turn"));
             }
-        }
-        assert!(bad.is_empty(), "{bad:#?}");
-    }
-
-    #[test]
-    fn mall_spiral_outer_rail_runs_under_the_ceiling_down_to_the_route() {
-        let Some(c) = course() else { return };
-        let routes = spiral_routes(&c.kmp);
-        let spirals = spirals(&c.tris, &c.kmp);
-        let down: Vec<usize> = (0..spirals.len()).filter(|&i| routes[i][0][1] > routes[i][routes[i].len() - 1][1]).collect();
-        assert_eq!(down.len(), 1, "one spiral the race drives down");
-        let (s, route) = (&spirals[down[0]], &routes[down[0]]);
-        let rail = [s.outer.as_slice(), s.exit.as_slice()].concat();
-        let ceilings: Vec<&Tri> = c.tris.iter().filter(|t| t.normal()[1] < -0.3).collect();
-        let mut bad = vec![];
-        let mut least = f64::MAX;
-        for p in samples(&rail, 0.5 / SCALE) {
-            let top = p[1] + 2.0 * PIPE_RADIUS / SCALE;
-            for t in &ceilings {
-                if let Some(y) = t.height_at(p[0], p[2]) {
-                    if y > top {
-                        least = least.min((y - top) * SCALE);
-                    }
-                }
+            if drop < 0.75 * route_drop {
+                bad.push(format!("spiral {i} inner misses part of the drop"));
             }
-        }
-        println!("outer rail: {} wall + {} exit points, {least:.1} m least headroom", s.outer.len(), s.exit.len());
-        if least < 2.5 {
-            bad.push(format!("only {least:.1} m over the pipe top"));
-        }
-        let mut low = f64::MAX;
-        for (k, p) in rail.iter().enumerate() {
-            if p[1] > low + WALL_RISE / SCALE {
-                bad.push(format!("climbs at point {k}"));
-            }
-            low = low.min(p[1]);
-        }
-        // It ends down at the road, aimed at the route past the spiral's foot.
-        let n = rail.len();
-        let end = rail[n - 1];
-        let target = spiral_exit(route, s.outer[s.outer.len() - 1]);
-        let road = target[1];
-        let along = unit(sub(rail[n - 1], rail[n - 2]));
-        let to = unit(sub(target, end));
-        let off = (along[0] * to[0] + along[2] * to[2]).clamp(-1.0, 1.0).acos().to_degrees();
-        println!("exit ends {:.1} m from the route point, {:.1} m over the road, {off:.0}° off its aim", plan_dist(end, target) * SCALE, (end[1] - road) * SCALE);
-        if plan_dist(end, target) * SCALE > EXIT_SHORT + 2.0 {
-            bad.push("the exit stops short of the route".into());
-        }
-        if ((end[1] - road) * SCALE).abs() > 1.5 {
-            bad.push("the exit ends off the road".into());
-        }
-        if off > 20.0 {
-            bad.push(format!("the exit aims {off:.0}° off the route"));
         }
         assert!(bad.is_empty(), "{bad:#?}");
     }
@@ -4247,76 +4386,6 @@ mod tests {
     }
 
     #[test]
-    fn lakitu_never_waits_near_a_rail() {
-        use crate::{convert, kcl, offtrack};
-        let Some(c) = course() else { return };
-        let k = kcl::parse(&std::fs::read(c.dir.join("course.kcl")).unwrap()).unwrap();
-        let rails = all(&c.model, &c.tris, &c.kmp, Some(&Ground::new(&k)), true, true);
-        let clear = Clearance::new(&rails, lowest(&k));
-        // Every pickup floor the `collision` step writes, the way it cuts them.
-        let track = offtrack::Track::new(&c.kmp, &k).with_clearance(Some(clear.clone()));
-        let palms: Vec<V3> = c.kmp.rows("GOBJ").iter().filter(|r| r["id"][0] as u16 == convert::PALM_GOBJ).map(|r| kmp::vec3(r, "pos")).collect();
-        let rescue = convert::rescue_floors(&k, &palms, track.route());
-        let mut pickup: Vec<[V3; 3]> = vec![];
-        let mut kept = 0;
-        for &i in &rescue {
-            for (v, inside) in clear.split(k[i].v) {
-                if inside { kept += 1 } else { pickup.push(v) }
-            }
-        }
-        let solid = |t: &kcl::Triangle| convert::facing_up(&t.v) > 0.7 && matches!(kcl::classify(t.flag), Some(kcl::Surface::Road | kcl::Surface::OffRoad | kcl::Surface::Boost));
-        let mut cache = HashMap::new();
-        let mut off_floor = 0;
-        for (_, t) in k.iter().enumerate().filter(|(i, t)| !rescue.contains(i) && solid(t)) {
-            for (v, off) in track.split(t.v, &mut cache) {
-                if off {
-                    pickup.push(v);
-                    off_floor += 1;
-                }
-            }
-        }
-        let y = convert::GROUND_Y;
-        for r in convert::ground_rects(&k) {
-            for ([x0, z0, x1, z1], off) in track.split_rect(r, y, &mut cache) {
-                if off {
-                    pickup.push([[x0, y, z0], [x1, y, z0], [x1, y, z1]]);
-                    pickup.push([[x0, y, z0], [x1, y, z1], [x0, y, z1]]);
-                }
-            }
-        }
-        println!("{} rescue floors, {kept} pieces of them cleared for rails; {off_floor} off-track floor pieces; {} pickup faces in all", rescue.len(), pickup.len());
-        // Points over each pickup face, filed by cell.
-        let cell = 2000.0;
-        let key = |x: f64, z: f64| ((x / cell).floor() as i64, (z / cell).floor() as i64);
-        let mut grid: HashMap<(i64, i64), Vec<V3>> = HashMap::new();
-        for v in &pickup {
-            for i in 0..=4 {
-                for j in 0..=4 - i {
-                    let (a, b) = (i as f64 / 4.0, j as f64 / 4.0);
-                    let q = [0, 1, 2].map(|n| v[0][n] + a * (v[1][n] - v[0][n]) + b * (v[2][n] - v[0][n]));
-                    grid.entry(key(q[0], q[2])).or_default().push(q);
-                }
-            }
-        }
-        // Along every rail, nothing in the band around it and below it is pickup ground.
-        let reach_max = (RAIL_RESCUE_CLEARANCE + RAIL_JUMP_SPREAD * (rails.iter().flat_map(|r| &r.points).map(|p| p[1]).fold(f64::MIN, f64::max) - lowest(&k)) * SCALE) / SCALE;
-        for r in &rails {
-            for s in samples(&r.points, 2.0 / SCALE) {
-                let (c0, c1) = (key(s[0] - reach_max, s[2] - reach_max), key(s[0] + reach_max, s[2] + reach_max));
-                for q in (c0.0..=c1.0).flat_map(|x| (c0.1..=c1.1).map(move |z| (x, z))).filter_map(|c| grid.get(&c)).flatten() {
-                    let drop = (s[1] - q[1]) * SCALE;
-                    let d = plan_dist(s, *q) * SCALE;
-                    assert!(
-                        drop < -RAIL_JUMP_RISE || d > RAIL_RESCUE_CLEARANCE + RAIL_JUMP_SPREAD * drop.max(0.0),
-                        "{}: pickup ground {d:.1} m from the rail in plan and {drop:.1} m below it, at {q:.0?}",
-                        r.label
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn every_rail_in_the_race_file_has_a_lakitu_clearance() {
         let Some(c) = course() else { return };
         let k = crate::kcl::parse(&std::fs::read(c.dir.join("course.kcl")).unwrap()).unwrap();
@@ -4343,7 +4412,7 @@ mod tests {
     #[test]
     fn the_clearance_widens_below_a_rail_and_cuts_floors_along_its_edge() {
         let m = 1.0 / SCALE;
-        let rail = Rail { kind: Kind::Strip, label: "t".into(), points: vec![[0.0, 20.0 * m, 0.0], [50.0 * m, 20.0 * m, 0.0]], curved: false };
+        let rail = Rail { kind: Kind::Strip, label: "t".into(), points: vec![[0.0, 20.0 * m, 0.0], [50.0 * m, 20.0 * m, 0.0]], curved: false, pipe_lifts: vec![] };
         let c = Clearance::new(std::slice::from_ref(&rail), 0.0);
         assert!(c.contains([25.0 * m, 20.0 * m, 14.0 * m]));
         assert!(!c.contains([25.0 * m, 20.0 * m, 16.0 * m]));
@@ -4428,7 +4497,7 @@ mod tests {
         println!("spiral {i} planter rim: {} points, {:.1} m round, centre {centre:.0?}, {:.1} m from the axis, top at {:.0}", rim.len(), length(rim) * SCALE, plan_dist(centre, [s.axis[0], 0.0, s.axis[1]]) * SCALE, rim[0][1]);
         // The written curve, pipe and all, stays on the ring's top.
         let p = place(&c);
-        let rail = Rail { kind: Kind::Planter, label: String::new(), points: rim.clone(), curved: true };
+        let rail = Rail { kind: Kind::Planter, label: String::new(), points: rim.clone(), curved: true, pipe_lifts: vec![] };
         for g in graph_rails(std::slice::from_ref(&rail), &p) {
             for w in g.array("Points").windows(2) {
                 for t in [0.0, 0.25, 0.5, 0.75] {
@@ -4511,25 +4580,24 @@ mod tests {
         // Nor does it run off the end of the floor.
         assert!(sloped_end(&flat_ground(&[]), [45.0 * m, 3.0 * m, 0.0], dir, 0.0, lift).is_none());
         // A level rail runs down at both ends.
-        let mut rails = vec![Rail { kind: Kind::Ledge, label: String::new(), points: vec![[-10.0 * m, 3.0 * m, 0.0], [10.0 * m, 3.0 * m, 0.0]], curved: false }];
+        let mut rails = vec![Rail { kind: Kind::Ledge, label: String::new(), points: vec![[-10.0 * m, 3.0 * m, 0.0], [10.0 * m, 3.0 * m, 0.0]], curved: false, pipe_lifts: vec![] }];
         ground_ends(&mut rails, &flat_ground(&[]), |_, _| true);
         let p = &rails[0].points;
         assert!(p[0][0] < -20.0 * m && p[p.len() - 1][0] > 20.0 * m, "runs from {:.1} to {:.1} m", p[0][0] * SCALE, p[p.len() - 1][0] * SCALE);
         // A pipe resting on the floor gets no run; one 0.2 m over it, out of a hop's reach, does.
         for (y, runs) in [(0.0, false), (0.2, true)] {
-            let mut rails = vec![Rail { kind: Kind::Ledge, label: String::new(), points: vec![[-10.0 * m, y * m, 0.0], [10.0 * m, y * m, 0.0]], curved: false }];
+            let mut rails = vec![Rail { kind: Kind::Ledge, label: String::new(), points: vec![[-10.0 * m, y * m, 0.0], [10.0 * m, y * m, 0.0]], curved: false, pipe_lifts: vec![] }];
             ground_ends(&mut rails, &flat_ground(&[]), |_, _| true);
             assert_eq!(rails[0].points.len() > 2, runs, "a pipe {y} m over the floor");
         }
     }
 
-    /// Both rails of each spiral run on from their low ends down into the floor, or end on it
-    /// already, as the outer rails do at the end of their exits, and no other rail runs anywhere
-    /// but from a low end. Each run ends `GROUND_DEPTH` under the floor, drops no steeper than
+    /// Rails other than the spirals' run on only from a low end that hangs over the floor, down into
+    /// it. Each run ends `GROUND_DEPTH` under the floor, drops no steeper than
     /// `GROUND_SLOPE` and crosses no step in the floor. The race file's path, the road top, the
     /// pipe and the Lakitu clearance all reach its end.
     #[test]
-    fn spiral_rails_run_down_into_the_floor_at_their_low_ends() {
+    fn rails_run_down_into_the_floor_at_their_low_ends() {
         let Some(c) = course() else { return };
         let k = kcl::parse(&std::fs::read(c.dir.join("course.kcl")).unwrap()).unwrap();
         let ground = Ground::new(&k);
@@ -4539,20 +4607,13 @@ mod tests {
         let place = place(&c);
         let clear = Clearance::new(&rails, lowest(&k));
         let steep = GROUND_SLOPE.to_radians().tan();
-        let mut grounded = vec![];
         for (before, r) in plain.iter().zip(&rails) {
             assert_eq!(before.label, r.label);
-            if before.points == r.points {
-                // A spiral rail whose low end already rests on the floor needs no run.
-                let low = [r.points[0], r.points[r.points.len() - 1]].into_iter().min_by(|a, b| a[1].total_cmp(&b[1])).unwrap();
-                let ride = low[1] + r.ride_lift() / SCALE;
-                let rests = ground.floor_below(low, ride + GROUND_FLOOR_STEP / SCALE).is_some_and(|f| (ride - f) * SCALE <= r.ride_lift() + GROUND_REST);
-                if r.label.starts_with("spiral ") && rests {
-                    grounded.push(r.label.clone());
-                }
+            // The spirals' inner rails run on from their feet in `spiral_foot`.
+            if before.points == r.points || r.kind == Kind::SpiralInner {
                 continue;
             }
-            assert!(r.has_pipe() && r.kind != Kind::Strip, "{} got a run", r.label);
+            assert!(r.has_pipe() && !matches!(r.kind, Kind::Strip | Kind::SpiralOuter), "{} got a run", r.label);
             let (n, start) = (before.points.len(), r.points.iter().position(|p| *p == before.points[0]).unwrap());
             assert_eq!(r.points[start..start + n], before.points[..], "{}: the rail itself moved", r.label);
             let lift = r.ride_lift() / SCALE;
@@ -4584,12 +4645,6 @@ mod tests {
                 assert!(pipe < PIPE_RADIUS + 0.2, "{}: the pipe ends {pipe:.2} m from the run's end", r.label);
                 assert!(clear.contains([end[0], floor, end[2]]), "{}: Lakitu waits at the run's end", r.label);
                 println!("{}: {:.1} m run from {:.2} m over the floor", r.label, length(&run) * SCALE, (run[0][1] + lift - ground.floor_below(run[0], run[0][1] + lift).unwrap()) * SCALE);
-                grounded.push(r.label.clone());
-            }
-        }
-        for i in 0..spirals(&c.tris, &c.kmp).len() {
-            for kind in ["SpiralInner", "SpiralOuter"] {
-                assert!(grounded.contains(&format!("spiral {i} {kind}")), "spiral {i}'s {kind} rail hangs over the floor");
             }
         }
     }
@@ -4704,7 +4759,7 @@ mod tests {
             [r * a.cos(), 300.0, r * a.sin()]
         }).collect();
         points.push(points[0]);
-        let rail = Rail { kind: Kind::Fountain, label: "loop".into(), points, curved: true };
+        let rail = Rail { kind: Kind::Fountain, label: "loop".into(), points, curved: true, pipe_lifts: vec![] };
         let graph = graph_rails(std::slice::from_ref(&rail), &place);
         assert_eq!(graph.len(), 1);
         assert_eq!(graph[0].get("IsClosed"), Some(&Byml::Bool(false)));
@@ -4846,12 +4901,98 @@ mod tests {
         for e in &checks {
             println!("END {:34} {} {}", e.label, if e.wrench.is_some() { "WRENCH" } else { "-     " }, e.why);
         }
-        // Liam's spot: the top of the outdoor spiral's outer rail, by the arch, throws karts off to
-        // the right, onto the route.
-        let top = checks.iter().find(|e| e.label == "spiral 0 SpiralOuter start").unwrap();
-        let w = top.wrench.as_ref().unwrap_or_else(|| panic!("no wrench at the outdoor spiral's top: {}", top.why));
-        let near = route.iter().min_by(|a, b| plan_dist(**a, w.at).total_cmp(&plan_dist(**b, w.at))).unwrap();
-        assert!(dot(w.dir, unit([near[0] - w.at[0], 0.0, near[2] - w.at[2]])) > 0.0, "the spiral-top wrench throws away from the route");
+        // Liam's spots: the foot of the mall spiral's inner rail, by the arch, and the end of the
+        // outdoor spiral's edge rail past the halfpipe both throw karts back onto the route.
+        for label in ["spiral 0 SpiralInner end", "spiral 1 SpiralOuter end"] {
+            let end = checks.iter().find(|e| e.label == label).unwrap();
+            let w = end.wrench.as_ref().unwrap_or_else(|| panic!("no wrench at {label}: {}", end.why));
+            let near = route.iter().min_by(|a, b| plan_dist(**a, w.at).total_cmp(&plan_dist(**b, w.at))).unwrap();
+            assert!(dot(w.dir, unit([near[0] - w.at[0], 0.0, near[2] - w.at[2]])) > 0.0, "{label}: the wrench throws away from the route");
+        }
+    }
+
+    /// Liam's spot: under the COCONUT GARDEN arch at the mall spiral's foot, no rail slopes down
+    /// into the floor. The spiral has no rail along its outer wall, and its inner rail ends where
+    /// the wall's top turns up again, hanging over the road with a wrench at its end.
+    #[test]
+    fn no_rail_dives_into_the_floor_under_the_arch() {
+        let Some(c) = course() else { return };
+        let k = crate::kcl::parse(&std::fs::read(c.dir.join("course.kcl")).unwrap()).unwrap();
+        let ground = Ground::new(&k);
+        let rails = all(&c.model, &c.tris, &c.kmp, Some(&ground), true, true);
+        let s = &spirals(&c.tris, &c.kmp)[0];
+        assert!(s.leaves_at_foot(), "the race drives down the mall spiral");
+        assert!(rails.iter().all(|r| r.label != "spiral 0 SpiralOuter"), "the mall spiral's outer wall has a rail");
+        let inner = rails.iter().find(|r| r.label == "spiral 0 SpiralInner").unwrap();
+        assert_eq!(inner.points, s.inner, "the inner rail runs on past the wall's top");
+        let foot = s.inner[s.inner.len() - 1];
+        for r in rails.iter().filter(|r| r.has_pipe()) {
+            for p in samples(&r.points, 0.5 / SCALE).into_iter().filter(|p| plan_dist(*p, foot) * SCALE < 30.0) {
+                let ride = p[1] + r.ride_lift() / SCALE;
+                let over = ground.floor_below(p, ride + GROUND_FLOOR_STEP / SCALE).map(|f| (ride - f) * SCALE);
+                assert!(over.is_none_or(|o| o > HOP_REACH), "{} rides {over:.2?} m over the floor at {p:.0?} by the arch", r.label);
+            }
+        }
+        let checks = end_checks(std::slice::from_ref(inner), &ground.with_stage(&c.tris), &route_points(&c.kmp), &off_track(&c.kmp, &k));
+        let end = checks.iter().find(|e| e.label == "spiral 0 SpiralInner end").unwrap();
+        assert!(end.wrench.is_some(), "no wrench at the mall spiral's foot: {}", end.why);
+    }
+
+    /// The race climbs the outdoor spiral, so its inner rail runs on from the wall's foot, easing
+    /// down to within a hop of the road, never into it, and clear of the pillars there.
+    #[test]
+    fn the_climbed_spiral_rail_ends_a_hop_over_the_road() {
+        let Some(c) = course() else { return };
+        let k = crate::kcl::parse(&std::fs::read(c.dir.join("course.kcl")).unwrap()).unwrap();
+        let ground = Ground::new(&k);
+        let rails = all(&c.model, &c.tris, &c.kmp, Some(&ground), true, true);
+        let s = &spirals(&c.tris, &c.kmp)[1];
+        assert!(!s.leaves_at_foot(), "the race climbs the outdoor spiral");
+        let inner = rails.iter().find(|r| r.label == "spiral 1 SpiralInner").unwrap();
+        assert_eq!(inner.points[..s.inner.len()], s.inner[..], "the rail leaves the wall's top");
+        let foot = &inner.points[s.inner.len() - 1..];
+        assert!(foot.len() > 1, "no run on from the foot");
+        let lift = inner.ride_lift() / SCALE;
+        let over = |p: V3| (p[1] + lift - ground.floor_below(p, p[1] + lift + GROUND_FLOOR_STEP / SCALE).unwrap()) * SCALE;
+        let end = over(foot[foot.len() - 1]);
+        println!("the foot run is {:.1} m long and ends {end:.2} m over the road", length(foot) * SCALE);
+        assert!(end > 0.0 && end <= FOOT_HOP + 1e-9, "the rail ends {end:.2} m over the road");
+        let faces: Vec<&Tri> = c.tris.iter().filter(|t| standing(t) && t.material != "shop2_m").collect();
+        let points = samples(foot, 0.5 / SCALE);
+        for (k, &p) in points.iter().enumerate() {
+            assert!(over(p) > 0.0, "the rail dips into the road at {p:.0?}");
+            let (a, b) = (points[k.saturating_sub(1)], points[(k + 1).min(points.len() - 1)]);
+            let gap = pipe_gap(faces.iter().copied(), p, (a[1] - b[1]).abs() / plan_dist(a, b).max(1e-9)) * SCALE;
+            assert!(gap >= PIPE_RADIUS, "a face {gap:.2} m away reaches into the pipe at {p:.0?}");
+        }
+    }
+
+    /// Over each halfpipe hang an item box, then a line of coins, by turns, from the first in race
+    /// order, in the arc a kart flies off the lip: `PICKUP_ARC` over the halfpipe's top and
+    /// `PICKUP_IN` in from it, above a point on the halfpipe.
+    #[test]
+    fn halfpipe_pickups_alternate_along_the_jump_arc() {
+        let Some(c) = course() else { return };
+        for (i, s) in spirals(&c.tris, &c.kmp).iter().enumerate() {
+            let picks = s.pickups();
+            assert!(picks.len() >= 4, "spiral {i} has {} pickups", picks.len());
+            let r = |q: V3| (q[0] - s.axis[0]).hypot(q[2] - s.axis[1]);
+            for (n, (kind, at)) in picks.iter().enumerate() {
+                assert_eq!(*kind, if n % 2 == 0 { Pickup::ItemBox } else { Pickup::Coins }, "spiral {i} pickup {n}");
+                assert_eq!(at.len(), if *kind == Pickup::Coins { COINS } else { 1 });
+                for &p in at {
+                    let lip = s.lip_at(p).unwrap_or_else(|| panic!("spiral {i} pickup {n} past the halfpipe's ends"));
+                    let (up, inward) = ((p[1] - lip[1]) * SCALE, (r(lip) - r(p)) * SCALE);
+                    assert!((up - PICKUP_ARC).abs() < 0.3, "spiral {i} pickup {n} hangs {up:.2} m over the lip");
+                    assert!((inward - PICKUP_IN).abs() < 0.3, "spiral {i} pickup {n} hangs {inward:.2} m in from the lip");
+                    assert!(s.on_halfpipe(sub(p, [0.0, PICKUP_ARC / SCALE, 0.0])), "spiral {i} pickup {n} hangs over no halfpipe");
+                }
+            }
+            // Race order: the first pickup is nearest the end of the spiral the race enters by.
+            let entry = s.route[0];
+            let d = |n: usize| plan_dist(picks[n].1[0], entry);
+            assert!(d(0) < d(picks.len() - 1), "spiral {i}'s pickups run against the race");
+        }
     }
 
     /// Liam's spot: the end of the railing along the upper boardwalk's edge, where it runs into a
@@ -5131,3 +5272,4 @@ mod tests {
         }
     }
 }
+

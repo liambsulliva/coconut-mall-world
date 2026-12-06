@@ -23,6 +23,8 @@ const AABB8_MAX: i32 = 251;
 pub const RAIL_TOP_TAG: u16 = 8;
 /// A rail top over or beside a boost floor: the rail top's metal road with the dash pad's boost.
 pub const RAIL_BOOST_TAG: u16 = 9;
+/// The tag of a halfpipe's wall, which launches a kart that rides up it into a trick jump.
+pub const HPWALL_TAG: u16 = 10;
 
 /// Whether `tag` is a rail's road top, boosting or not.
 pub fn is_rail_top(tag: u16) -> bool {
@@ -32,7 +34,7 @@ pub fn is_rail_top(tag: u16) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct CollisionTri {
     pub v: [[f64; 3]; 3],
-    /// Material index in Phive `sec[1]` / `sec[2]`: 0 = road, 1 = off-road, 2 = unridable wall, 3 = boost, 4 = pole, 5 = ridable wall, 6 = rescue, 7 = trampoline, 8 = metal rail top, 9 = metal rail top that boosts.
+    /// Material index in Phive `sec[1]` / `sec[2]`: 0 = road, 1 = off-road, 2 = unridable wall, 3 = boost, 4 = pole, 5 = ridable wall, 6 = rescue, 7 = trampoline, 8 = metal rail top, 9 = metal rail top that boosts, 10 = halfpipe wall.
     pub tag: u16,
 }
 
@@ -463,9 +465,15 @@ fn add_materials(mats: &mut Vec<u8>, filters: &mut Vec<u8>) -> Result<()> {
         mats.extend(row("040000000d0000000001000000000000"));
         filters.extend(row("ffffffffffffffffffffffffffffffff"));
     }
+    // The halfpipe wall is type 0x22, HPWall, with the row and filter DK Pass, Desert Hills, Dino
+    // Dino Jungle, DK Jungle, Koopa Troopa Beach and Dino Bones all ship.
+    if mats.len() == 160 && filters.len() == 160 {
+        mats.extend(row("22000000130000000000000000000000"));
+        filters.extend(row("0a00000000000000ffffffffffffffff"));
+    }
     let types: Vec<u8> = mats.chunks(16).map(|r| r[0]).collect();
-    if types.len() != 10 || types[2..] != [0x0a, 0x04, 0x1e, 0x0a, 0x0f, 0x13, 0x04, 0x04] || filters.len() != mats.len() {
-        return Err(format!("donor material rows end up as types {types:02x?}, not the 10 collision tags").into());
+    if types.len() != 11 || types[2..] != [0x0a, 0x04, 0x1e, 0x0a, 0x0f, 0x13, 0x04, 0x04, 0x22] || filters.len() != mats.len() {
+        return Err(format!("donor material rows end up as types {types:02x?}, not the 11 collision tags").into());
     }
     Ok(())
 }
@@ -708,7 +716,7 @@ mod tests {
         let mut filters = hex_rows(&["ffffff1f00000000ffffff0700000000"; 3]);
         add_materials(&mut mats, &mut filters).unwrap();
         let rows: Vec<&[u8]> = mats.chunks(16).collect();
-        assert_eq!(rows.len(), 10);
+        assert_eq!(rows.len(), 11);
         assert_eq!(rows[RAIL_TOP_TAG as usize], hex_rows(&["040000000d0000000000000000000000"]));
         // The boosting rail top is the rail top with the dash pad's boost flag.
         assert_eq!(rows[RAIL_BOOST_TAG as usize], hex_rows(&["040000000d0000000001000000000000"]));
@@ -724,6 +732,9 @@ mod tests {
         assert_eq!(rows[5], hex_rows(&["0a000000050000000000000000000000"]));
         assert_eq!(rows[6], hex_rows(&["0f000000080000000000000000000000"]));
         assert_eq!(rows[7], hex_rows(&["13000000020000000000000000000000"]));
+        // The halfpipe wall is the shipped HPWall row.
+        assert_eq!(rows[HPWALL_TAG as usize], hex_rows(&["22000000130000000000000000000000"]));
+        assert_eq!(&filters[160..176], hex_rows(&["0a00000000000000ffffffffffffffff"]));
         // A donor with another number of rows gets no pole row, so it fails instead.
         let mut mats = hex_rows(&["04000000040000000000000000000000"; 2]);
         let mut filters = hex_rows(&["ffffff1f00000000ffffff0700000000"; 2]);

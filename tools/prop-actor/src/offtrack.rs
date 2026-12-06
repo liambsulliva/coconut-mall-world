@@ -12,7 +12,7 @@ const MARGIN: f64 = 1000.0;
 /// as its stretch of track.
 const REACH: f64 = 8000.0;
 /// Height within which a route point and a floor point are on the same level, in Wii units.
-const LEVEL: f64 = 600.0;
+pub const LEVEL: f64 = 600.0;
 /// How many of the nearest route points on its level must all be behind walls for a floor point
 /// to be walled off.
 const NEAREST: usize = 24;
@@ -26,6 +26,15 @@ const MIN_GROUND_PIECE: f64 = 1000.0;
 const WALL_RUN: f64 = 1700.0;
 /// How close to the route, in plan on its level, a walled-off floor point still counts as track.
 const CLEAR: f64 = 800.0;
+/// How far from the route, in plan on its level, a floor point is off the track whatever stands
+/// between: roofs, tops and the grounds round the course a kart reaches by a jump or a wall
+/// ride.
+pub const OFF_ROUTE: f64 = 3333.0;
+/// How close to the route, in plan on its level, grass the course model draws is still track:
+/// the edge of a bed the route crosses.
+const GRASS_CLEAR: f64 = CLEAR;
+/// How far above or below drawn grass a floor point still lies on it, in Wii units.
+const GRASS_LEVEL: f64 = 150.0;
 /// The height above a floor point at which walls block its view of the route: about a kart's.
 const SIGHT: f64 = 150.0;
 /// Grid cell for the route and wall lookups, in Wii units.
@@ -41,6 +50,9 @@ pub struct Track {
     wall_grid: HashMap<(i64, i64), Vec<usize>>,
     /// The space around the grind rails, which is never off the track.
     clearance: Option<Clearance>,
+    /// The grass the course model draws on floors, filed by plan cell.
+    grass: Vec<[[f64; 3]; 3]>,
+    grass_grid: HashMap<(i64, i64), Vec<usize>>,
 }
 
 fn cell(x: f64, z: f64) -> (i64, i64) {
@@ -193,13 +205,55 @@ impl Track {
                 }
             }
         }
-        Track { quads, route, route_grid, walls, wall_grid, clearance: None }
+        Track { quads, route, route_grid, walls, wall_grid, clearance: None, grass: vec![], grass_grid: HashMap::new() }
     }
 
     /// The same track, with no floor in `clearance` off it.
     pub fn with_clearance(mut self, clearance: Option<Clearance>) -> Track {
         self.clearance = clearance;
         self
+    }
+
+    /// The same track, with the grass the course model draws: off the route, it is pickup ground.
+    pub fn with_grass(mut self, grass: Vec<[[f64; 3]; 3]>) -> Track {
+        self.grass_grid.clear();
+        for (i, v) in grass.iter().enumerate() {
+            let (c0, c1) = (cell(v.iter().map(|p| p[0]).fold(f64::MAX, f64::min), v.iter().map(|p| p[2]).fold(f64::MAX, f64::min)), cell(v.iter().map(|p| p[0]).fold(f64::MIN, f64::max), v.iter().map(|p| p[2]).fold(f64::MIN, f64::max)));
+            for cx in c0.0..=c1.0 {
+                for cz in c0.1..=c1.1 {
+                    self.grass_grid.entry((cx, cz)).or_default().push(i);
+                }
+            }
+        }
+        self.grass = grass;
+        self
+    }
+
+    fn on_grass(&self, p: [f64; 3]) -> bool {
+        self.grass_grid.get(&cell(p[0], p[2])).into_iter().flatten().any(|&i| {
+            let t = kcl::Triangle { v: self.grass[i], flag: 0 };
+            kcl::floor_at_any(std::slice::from_ref(&t), p[0], p[2]).is_some_and(|y| (y - p[1]).abs() <= GRASS_LEVEL)
+        })
+    }
+
+    /// Whether floor point `p` lies off the race route whatever the walls and rails round it: no
+    /// route point on its level within `OFF_ROUTE`, or on grass further than `GRASS_CLEAR` from
+    /// the nearest.
+    pub fn off_route(&self, p: [f64; 3]) -> bool {
+        let nearest = self.route_gap(p, OFF_ROUTE);
+        nearest == f64::MAX || (nearest > GRASS_CLEAR && self.on_grass(p))
+    }
+
+    /// Whether floor point `p` lies within `CLEAR` of the route on its level in plan: the edge of
+    /// the road itself, whatever the floor round it.
+    pub fn near_route(&self, p: [f64; 3]) -> bool {
+        self.route_gap(p, CLEAR) <= CLEAR
+    }
+
+    /// How far floor point `p` lies from the nearest route point on its level in plan, if one
+    /// lies within `r`.
+    pub fn route_gap(&self, p: [f64; 3], r: f64) -> f64 {
+        self.route_near(p[0], p[2], r).filter(|q| (q[1] - p[1]).abs() <= LEVEL).map(|q| (q[0] - p[0]).hypot(q[2] - p[2])).fold(f64::MAX, f64::min)
     }
 
     fn near_rail(&self, v: &[[f64; 3]; 3]) -> bool {
@@ -225,7 +279,7 @@ impl Track {
     /// wall where it stands at `SIGHT` above `p`; an invisible wall (`Some(true)`) anywhere along
     /// its footprint, when it reaches that height and starts at most `LEVEL` above `p`, as the
     /// Wii often stacks one on top of a visible wall.
-    fn walled(&self, p: [f64; 3], q: [f64; 3]) -> Option<bool> {
+    pub(crate) fn walled(&self, p: [f64; 3], q: [f64; 3]) -> Option<bool> {
         let h = p[1] + SIGHT;
         let (c0, c1) = (cell(p[0].min(q[0]), p[2].min(q[2])), cell(p[0].max(q[0]), p[2].max(q[2])));
         let mut out = None;
@@ -251,11 +305,15 @@ impl Track {
         out
     }
 
-    /// Whether floor point `p` is off the track: more than `MARGIN` outside every checkpoint
-    /// quad, or at least `CLEAR` from the route on its level with each of the nearest route
-    /// points there behind a wall, an invisible wall for at least one of them. Visible walls alone
-    /// stand between lanes as often as between track and the ground beside it.
+    /// Whether floor point `p` is off the track: off the route (`off_route`), more than `MARGIN`
+    /// outside every checkpoint quad, or at least `CLEAR` from the route on its level with each
+    /// of the nearest route points there behind a wall, an invisible wall for at least one of
+    /// them. Visible walls alone stand between lanes as often as between track and the ground
+    /// beside it.
     pub fn is_off(&self, p: [f64; 3]) -> bool {
+        if self.off_route(p) {
+            return true;
+        }
         if self.clearance.as_ref().is_some_and(|c| c.contains(p)) {
             return false;
         }
@@ -291,15 +349,21 @@ impl Track {
     }
 
     /// Floor triangle `v` cut into pieces that are each wholly off the track (true) or not
-    /// (false). A piece still mixed at `MIN_PIECE` stays track, and so does any piece a route
-    /// point stands over.
+    /// (false). A piece still mixed at `MIN_PIECE` stays track, and so does one of that size a
+    /// route point stands over.
     pub fn split(&self, v: [[f64; 3]; 3], cache: &mut HashMap<[i64; 3], bool>) -> Vec<([[f64; 3]; 3], bool)> {
+        self.split_by(v, cache, &|p| self.is_off(p))
+    }
+
+    /// Floor triangle `v` cut the same way, with `off` judging each point, and `cache` holding
+    /// what it said.
+    pub fn split_by(&self, v: [[f64; 3]; 3], cache: &mut HashMap<[i64; 3], bool>, off: &dyn Fn([f64; 3]) -> bool) -> Vec<([[f64; 3]; 3], bool)> {
         let mut out = vec![];
-        self.split_into(v, cache, &mut out);
+        self.split_into(v, cache, off, &mut out);
         out
     }
 
-    fn split_into(&self, v: [[f64; 3]; 3], cache: &mut HashMap<[i64; 3], bool>, out: &mut Vec<([[f64; 3]; 3], bool)>) {
+    fn split_into(&self, v: [[f64; 3]; 3], cache: &mut HashMap<[i64; 3], bool>, is_off: &dyn Fn([f64; 3]) -> bool, out: &mut Vec<([[f64; 3]; 3], bool)>) {
         // A barycentric grid of 15 points, quarters along each edge.
         let mut offs = 0;
         let mut n = 0;
@@ -308,7 +372,7 @@ impl Track {
                 let (a, b) = (i as f64 / 4.0, j as f64 / 4.0);
                 let p = [0, 1, 2].map(|k| v[0][k] + a * (v[1][k] - v[0][k]) + b * (v[2][k] - v[0][k]));
                 let key = p.map(|x| (x * 4.0).round() as i64);
-                let off = *cache.entry(key).or_insert_with(|| self.is_off(p));
+                let off = *cache.entry(key).or_insert_with(|| is_off(p));
                 offs += off as usize;
                 n += 1;
             }
@@ -317,19 +381,20 @@ impl Track {
             out.push((v, false));
             return;
         }
-        if offs == n && !self.near_rail(&v) {
-            out.push((v, !self.under_route(&v)));
+        if offs == n && !self.near_rail(&v) && !self.under_route(&v) {
+            out.push((v, true));
             return;
         }
         let edge = (0..3).map(|k| (0..3).map(|a| (v[(k + 1) % 3][a] - v[k][a]).powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max);
+        // At the smallest size a piece is off where every point of it is, whatever rail lies by.
         if edge <= MIN_PIECE {
-            out.push((v, false));
+            out.push((v, offs == n && !self.under_route(&v)));
             return;
         }
         let m = |a: usize, b: usize| [0, 1, 2].map(|k| (v[a][k] + v[b][k]) / 2.0);
         let (m01, m12, m20) = (m(0, 1), m(1, 2), m(2, 0));
         for t in [[v[0], m01, m20], [m01, v[1], m12], [m20, m12, v[2]], [m01, m12, m20]] {
-            self.split_into(t, cache, out);
+            self.split_into(t, cache, is_off, out);
         }
     }
 
@@ -488,7 +553,7 @@ mod tests {
         // A wall 1000 long across x = 0, standing on y = 0 and 400 tall.
         let wall = [[0.0, 0.0, -500.0], [0.0, 0.0, 500.0], [0.0, 400.0, 0.0]];
         let grid = HashMap::from([(-1, -1), (-1, 0), (0, -1), (0, 0)].map(|c| (c, vec![0])));
-        let track = Track { quads: vec![], route: vec![], route_grid: HashMap::new(), walls: vec![(wall, true)], wall_grid: grid, clearance: None };
+        let track = Track { quads: vec![], route: vec![], route_grid: HashMap::new(), walls: vec![(wall, true)], wall_grid: grid, clearance: None, grass: vec![], grass_grid: HashMap::new() };
         assert_eq!(track.walled([-100.0, 0.0, 0.0], [100.0, 0.0, 0.0]), Some(true));
         assert_eq!(track.walled([-100.0, 2000.0, 0.0], [100.0, 2000.0, 0.0]), None);
         assert_eq!(track.walled([-100.0, 0.0, 900.0], [100.0, 0.0, 900.0]), None);
