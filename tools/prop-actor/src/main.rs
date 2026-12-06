@@ -18,11 +18,13 @@ mod inspect;
 mod kcl;
 mod kmp;
 mod le;
+mod mals;
 mod minimap;
 mod phive_writer;
 mod resdic;
 mod sarc;
 mod sign;
+mod stage_ui;
 mod upscale;
 mod wbfs;
 mod wii_szs;
@@ -120,32 +122,47 @@ struct Args {
     model_info_from: Option<String>,
     /// Hour of day the race runs at, from 0 to 24.
     race_time: f32,
+    /// Map diorama art and its shadow, popup photo and course name for the menus (`stage_ui`).
+    diorama: Option<PathBuf>,
+    diorama_shadow: Option<PathBuf>,
+    popup: Option<PathBuf>,
+    course_name: Option<String>,
+}
+
+impl Args {
+    fn defaults() -> Result<Args> {
+        let home = PathBuf::from(env::var("HOME")?);
+        Ok(Args {
+            romfs: home.join("Games/MKW Dump/updates/917504/romfs"),
+            template: home.join("Games/GBAPeachCircuit/romfs"),
+            model: PathBuf::new(),
+            tex: PathBuf::new(),
+            part: "CMallPart000".into(),
+            course: "Banc/Race_MooMooFarm_A_00[Game03].bcett.byml.zs".into(),
+            at: Vec3::ZERO,
+            rotate: [0.0; 3],
+            out: PathBuf::from("tmp/prop-actor/mods/CoconutProp"),
+            place: true,
+            physics: false,
+            strip_race: false,
+            bphsh: None,
+            kmp_path: None,
+            wii_brres: None,
+            bgm_normal: None,
+            bgm_fast: None,
+            vanilla_model: None,
+            model_info_from: None,
+            race_time: 12.0,
+            diorama: None,
+            diorama_shadow: None,
+            popup: None,
+            course_name: None,
+        })
+    }
 }
 
 fn parse_args() -> Result<Args> {
-    let home = PathBuf::from(env::var("HOME")?);
-    let mut a = Args {
-        romfs: home.join("Games/MKW Dump/updates/917504/romfs"),
-        template: home.join("Games/GBAPeachCircuit/romfs"),
-        model: PathBuf::new(),
-        tex: PathBuf::new(),
-        part: "CMallPart000".into(),
-        course: "Banc/Race_MooMooFarm_A_00[Game03].bcett.byml.zs".into(),
-        at: Vec3::ZERO,
-        rotate: [0.0; 3],
-        out: PathBuf::from("tmp/prop-actor/mods/CoconutProp"),
-        place: true,
-        physics: false,
-        strip_race: false,
-        bphsh: None,
-        kmp_path: None,
-        wii_brres: None,
-        bgm_normal: None,
-        bgm_fast: None,
-        vanilla_model: None,
-        model_info_from: None,
-        race_time: 12.0,
-    };
+    let mut a = Args::defaults()?;
     let mut it = env::args().skip(1);
     while let Some(flag) = it.next() {
         if flag == "--no-place" || flag == "--keep-physics" || flag == "--strip-race" {
@@ -183,11 +200,18 @@ fn parse_args() -> Result<Args> {
             "--vanilla-model" => a.vanilla_model = Some(v),
             "--model-info-from" => a.model_info_from = Some(v),
             "--race-time" => a.race_time = v.parse()?,
+            "--diorama" => a.diorama = Some(v.into()),
+            "--diorama-shadow" => a.diorama_shadow = Some(v.into()),
+            "--popup" => a.popup = Some(v.into()),
+            "--course-name" => a.course_name = Some(v),
             _ => return Err(format!("unknown option {flag}").into()),
         }
     }
     if a.model.as_os_str().is_empty() || a.tex.as_os_str().is_empty() {
         return Err("usage: prop-actor --model PART.bfres.zs --tex TEXDIR [--at x,y,z] [--yaw deg] [--part NAME] [--course REL] [--out MODDIR]".into());
+    }
+    if a.diorama.is_some() != a.diorama_shadow.is_some() {
+        return Err("--diorama and --diorama-shadow go together".into());
     }
     Ok(a)
 }
@@ -565,8 +589,30 @@ fn main() -> Result<()> {
         patch_general_format(&a, &mod_root, &mut sizes)?;
     }
     install_bgm(&a, &mod_root, &mut sizes)?;
+    install_stage_ui(&a, &mod_root, &mut sizes)?;
     write_sizes(&a, &mod_root, &sizes)?;
     println!("{}", a.out.display());
+    Ok(())
+}
+
+/// The course's map diorama, popup photo and name in place of the replaced course's, from the
+/// `--diorama`, `--diorama-shadow`, `--popup` and `--course-name` options.
+fn install_stage_ui(a: &Args, mod_root: &Path, sizes: &mut BTreeMap<String, (usize, Option<PathBuf>)>) -> Result<()> {
+    let race = mkwtrack::banc::course_base(&a.course);
+    let stage = stage_ui::stage_of(&race);
+    let mut images = vec![];
+    if let (Some(art), Some(shadow)) = (&a.diorama, &a.diorama_shadow) {
+        images.extend(stage_ui::dioramas(&stage_ui::load_png(art)?, &stage_ui::load_png(shadow)?)?);
+    }
+    if let Some(photo) = &a.popup {
+        images.extend(stage_ui::popups(&a.romfs, &stage, &stage_ui::load_png(photo)?)?);
+    }
+    if !images.is_empty() {
+        stage_ui::write_layouts(&a.romfs, mod_root, &stage, &images, sizes)?;
+    }
+    if let Some(name) = &a.course_name {
+        stage_ui::write_names(&a.romfs, mod_root, &race, &stage, name, sizes)?;
+    }
     Ok(())
 }
 
@@ -1382,7 +1428,8 @@ fn lap_side_rails(lap: &mut Byml, gates: &[([f32; 3], f32, Vec<usize>, [f32; 2])
     for rail in &mut rails {
         let pts = rail.array_mut("Points");
         for p in pts.iter_mut() {
-            let w = byml::vec3(p.get("RectSize"), [0.0; 3])[0];
+            // RectSize is [width, height], which `byml::vec3` reads as its default.
+            let w = p.array("RectSize").first().and_then(Byml::as_f64).unwrap_or(0.0) as f32;
             p.insert("RectSize", Byml::floats(&[w.max(LAP_SIDE_RAIL_MIN_WIDTH), 160.0]));
         }
         let (Some(first), Some(last)) = (pts.first().and_then(|p| p.u64_of("Hash")), pts.last().and_then(|p| p.u64_of("Hash"))) else { continue };
@@ -1562,6 +1609,24 @@ fn build_lap_rails(template: &Byml, gates: &[([f32; 3], f32, Vec<usize>, [f32; 2
 mod tests {
     use super::*;
 
+    /// The course intro plays as shipped: the general_format archive keeps its camera.
+    #[test]
+    fn general_format_keeps_the_shipped_intro() {
+        let Some(romfs) = stage_ui::tests::romfs() else { return };
+        let out = env::temp_dir().join(format!("prop-actor-gf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        let a = Args { romfs: romfs.clone(), strip_race: true, ..Args::defaults().unwrap() };
+        let mut sizes = BTreeMap::new();
+        patch_general_format(&a, &out, &mut sizes).unwrap();
+        let rel = sizes.keys().find(|k| k.starts_with("System/GymlArchive/")).unwrap();
+        let ours = mkwtrack::sarc::read(&read_file(&out.join(rel)).unwrap()).unwrap();
+        let shipped = mkwtrack::sarc::read(&read_file(&romfs.join(rel)).unwrap()).unwrap();
+        let intro = format!("Gyml/DemoLocationGParam/CourseIntro_{}.game__DemoLocationGParam.bgyml", mkwtrack::banc::course_base(&a.course));
+        assert!(shipped.contains_key(&intro));
+        assert_eq!(ours.get(&intro), shipped.get(&intro));
+        fs::remove_dir_all(out).unwrap();
+    }
+
     #[test]
     fn model_info_casts_live_shadows() {
         let mut root = Byml::Map(BTreeMap::new());
@@ -1688,6 +1753,28 @@ mod tests {
         let width = |p: &Byml| p.array("RectSize").first().and_then(Byml::as_f64).unwrap_or(0.0);
         assert!(tunnel.array("Points").iter().all(|p| width(p) >= LAP_SIDE_RAIL_MIN_WIDTH as f64));
         assert_rails_join_at_ends(&rails);
+    }
+
+    #[test]
+    fn lap_side_rail_gates_keep_the_wii_checkpoint_width() {
+        let groups = vec![(0, 6, vec![1, 3]), (6, 3, vec![2]), (9, 3, vec![0]), (12, 2, vec![2])];
+        let mut mids: Vec<[f32; 2]> = (0..12).map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 12.0;
+            [500.0 * a.cos(), 500.0 * a.sin()]
+        }).collect();
+        mids.extend([[-150.0, 200.0], [-250.0, 100.0]]);
+        let mut gates = gates_for(&mids, &groups);
+        // One tunnel checkpoint wider than the minimum and one narrower.
+        gates[12].1 = 95.0;
+        gates[13].1 = 20.0;
+        let mut lap = lap_loop(&gates, &(0..12).collect::<Vec<_>>());
+        let side = lap_side_rails(&mut lap, &gates, &groups);
+        let widths: Vec<f64> = side
+            .iter()
+            .flat_map(|r| r.array("Points").iter().filter(|p| p.u64_of("Hash").is_some_and(|h| [12, 13].map(|i| 0x00C0_C0A0_0000_0000 | i).contains(&h))).cloned().collect::<Vec<_>>())
+            .map(|p| p.array("RectSize").first().and_then(Byml::as_f64).unwrap())
+            .collect();
+        assert_eq!(widths, [95.0, LAP_SIDE_RAIL_MIN_WIDTH as f64]);
     }
 
     #[test]

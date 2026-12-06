@@ -79,6 +79,25 @@ pub fn tile(linear: &[u8], width_bytes: usize, rows: usize, block_height: usize)
     out
 }
 
+/// A shipped single-mip ASTC 4x4 sRGB layout BNTX with its image replaced by `rgba`, encoded
+/// and tiled the way the file stores it. Every byte outside the image stays as shipped,
+/// including the memory pool block.
+pub fn replace_image(template: &[u8], rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let tex = mkwtrack::bntx::parse(template)?.remove(0);
+    if (tex.width as usize, tex.height as usize, tex.format, tex.mip_count, tex.array_count) != (w, h, 0x2D06, 1, 1) {
+        return Err(format!("{}: expected one {w}x{h} ASTC 4x4 sRGB mip, found {}x{} format {:#06x} with {} mips", tex.name, tex.width, tex.height, tex.format, tex.mip_count).into());
+    }
+    let (bx, by) = (w.div_ceil(4), h.div_ceil(4));
+    let tiled = tile(&crate::astc::compress(rgba, w, h), bx * 16, by, mip_block_height(tex.block_height_log2, by));
+    let off = tex.mip_offsets[0];
+    if off + tiled.len() > template.len() {
+        return Err(format!("{}: image runs {} bytes past the file", tex.name, off + tiled.len() - template.len()).into());
+    }
+    let mut out = template.to_vec();
+    out[off..off + tiled.len()].copy_from_slice(&tiled);
+    Ok(out)
+}
+
 #[cfg(test)]
 pub fn untile(tiled: &[u8], width_bytes: usize, rows: usize, block_height: usize) -> Vec<u8> {
     let mut out = vec![0; width_bytes * rows];
@@ -396,7 +415,7 @@ mod tests {
         let rms = (diffs.iter().map(|&d| (d * d) as f64).sum::<f64>() / diffs.len() as f64).sqrt();
         let worst = *diffs.iter().max().unwrap();
         assert!(rms < 4.0 && worst <= 32, "rms {rms:.2}, worst channel error {worst}");
-        // Clear and fully grey areas come back exact (void-extent blocks).
+        // Clear and fully grey areas come back exact.
         assert_eq!(&img.rgba[..4], &[0, 0, 0, 0]);
         assert_eq!(&img.rgba[(10 * w + 37) * 4..][..4], &[226, 226, 226, 255]);
     }
