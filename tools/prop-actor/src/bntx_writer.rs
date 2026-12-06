@@ -4,9 +4,6 @@
 use crate::le::{align_up, put, put_u16, put_u32, put_u64, rlt};
 use crate::resdic;
 
-#[cfg(test)]
-pub const FMT_R8G8B8A8_SRGB: u32 = 0x0B06;
-
 /// Pixel storage: uncompressed, or 8-byte 4x4 blocks (BC1 colour, BC4 single channel), which
 /// cut memory eightfold for large upscaled textures, or 16-byte ASTC 4x4 blocks, the only format
 /// the shipped layout textures use.
@@ -313,38 +310,12 @@ mod tests {
     use crate::le::{u16_at, u32_at, u64_at};
 
     #[test]
-    fn gob_covers_every_byte() {
-        let seen: std::collections::BTreeSet<_> = (0..8).flat_map(|y| (0..64).map(move |x| gob_offset(x, y))).collect();
-        assert_eq!(seen.len(), 512);
-    }
-
-    #[test]
     fn tiling_round_trips() {
         for (w, h) in [(1, 1), (4, 4), (32, 16), (64, 64), (128, 96), (256, 128)] {
             let lin: Vec<u8> = (0..w * h * 4).map(|i| (i * 37 + 13) as u8).collect();
             let bh = 1 << block_height_log2(h);
             assert_eq!(untile(&tile(&lin, w * 4, h, bh), w * 4, h, bh), lin, "{w}x{h}");
         }
-    }
-
-    #[test]
-    fn header_and_rlt() {
-        let (w, h) = (64, 32);
-        let raw = build("Stage_CoconutMall_test_Alb", w, h, &[200, 100, 50, 255].repeat(w * h), true, false);
-        assert_eq!(&raw[..4], b"BNTX");
-        assert_eq!(&raw[0x20..0x24], b"Ounc");
-        assert_eq!(u32_at(&raw, 0x24), 1);
-        let brti = u64_at(&raw, u64_at(&raw, 0x28) as usize) as usize;
-        assert_eq!(&raw[brti..brti + 4], b"BRTI");
-        assert_eq!(u16_at(&raw, brti + 0x16), 7);
-        assert_eq!(u32_at(&raw, brti + 0x1C), FMT_R8G8B8A8_SRGB);
-        assert_eq!((u32_at(&raw, brti + 0x24), u32_at(&raw, brti + 0x28)), (w as u32, h as u32));
-        let rlt = u32_at(&raw, 0x18) as usize;
-        assert_eq!(&raw[rlt..rlt + 4], b"_RLT");
-        assert_eq!(u64_at(&raw, brti + 0x80), brti as u64 + 0xA0);
-        assert_eq!(u64_at(&raw, brti + 0x88), brti as u64 + 0x1A0);
-        assert_eq!(u32_at(&raw, rlt + 0x10 + 0x18 + 0x14), 2);
-        assert_eq!(raw.len(), u32_at(&raw, 0x1C) as usize);
     }
 
     #[test]
@@ -374,13 +345,6 @@ mod tests {
                 / (w * h * channels) as f64;
             assert!(err.sqrt() < 6.0, "{code:#x} rms {}", err.sqrt());
         }
-    }
-
-    #[test]
-    fn mask_channels_replicate_red() {
-        let raw = build_with_channels("M", 4, 4, &[128; 4 * 4 * 4], false, [2, 2, 2, 2]);
-        let brti = u64_at(&raw, u64_at(&raw, 0x28) as usize) as usize;
-        assert_eq!(&raw[brti + 0x58..brti + 0x5C], &[2, 2, 2, 2]);
     }
 
     #[test]

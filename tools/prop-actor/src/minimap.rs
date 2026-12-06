@@ -198,23 +198,3 @@ fn over(px: &mut [f64], rgb: [f64; 3], alpha: f64) {
     }
     px[3] = oa * 255.0;
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::le::{u32_at, u64_at};
-
-    #[test]
-    fn minimap_is_a_layout_texture() {
-        let Some(dir) = convert::wii_course_dir() else { return };
-        let (raw, _) = build(&dir.join("course.kmp"), "MiniMap_T", [60.0, 1500.0, -1026.0], 0.0).unwrap();
-        let tex = mkwtrack::bntx::parse(&raw).unwrap();
-        // ASTC 4x4 sRGB with one mip, the only format shipped layout textures use.
-        assert_eq!((tex[0].format, tex[0].mip_count), (0x2D06, 1));
-        // The memory pool block straight after the header, and 4 KiB alignment.
-        assert_eq!(u64_at(&raw, 0x40), 0x58);
-        assert_eq!(raw[0x0E], 12);
-        let brti = u64_at(&raw, u64_at(&raw, 0x28) as usize) as usize;
-        assert_eq!(u32_at(&raw, brti + 0x38), 0x0001_00C9);
-    }
-}

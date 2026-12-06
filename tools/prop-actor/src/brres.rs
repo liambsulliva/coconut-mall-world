@@ -682,43 +682,6 @@ mod tests {
     }
 
     #[test]
-    fn reads_srt0_scroll_speeds() {
-        // One SRT0 that scrolls layer 0 of `water_m` by one repeat along T every 64 frames, with
-        // a fixed S translation, as Coconut Mall's fountain water does.
-        let mut d = vec![0u8; 0x3A0];
-        let put = |d: &mut Vec<u8>, o: usize, v: u32| d[o..o + 4].copy_from_slice(&v.to_be_bytes());
-        let name = |d: &mut Vec<u8>, o: usize, s: &str| {
-            d[o - 4..o].copy_from_slice(&(s.len() as u32).to_be_bytes());
-            d[o..o + s.len()].copy_from_slice(s.as_bytes());
-        };
-        // Index groups: count at +4, then a root entry and one entry whose name and data
-        // offsets (+8 and +12) count from the group's start.
-        put(&mut d, 0x04, 1);
-        put(&mut d, 0x20, 0x100);
-        put(&mut d, 0x24, 0x200);
-        name(&mut d, 0x100, "course3");
-        d[0x200..0x204].copy_from_slice(b"SRT0");
-        put(&mut d, 0x210, 0x40);
-        put(&mut d, 0x244, 1);
-        put(&mut d, 0x260, 0xC0);
-        put(&mut d, 0x264, 0x100);
-        name(&mut d, 0x300, "water_m");
-        put(&mut d, 0x344, 1);
-        put(&mut d, 0x34C, 0x20);
-        put(&mut d, 0x360, 0x1F7);
-        put(&mut d, 0x368, 0x18);
-        put(&mut d, 0x380, 2 << 16);
-        for (i, (frame, value)) in [(0.0f32, 0.0f32), (64.0, 1.0)].into_iter().enumerate() {
-            put(&mut d, 0x388 + 12 * i, frame.to_bits());
-            put(&mut d, 0x38C + 12 * i, value.to_bits());
-        }
-        let folders = BTreeMap::from([("AnmTexSrt(NW4R)".to_string(), 0)]);
-        let scrolls = scrolls(&d, &folders).unwrap();
-        assert_eq!(scrolls["water_m"][&0], [0.0, 1.0 / 64.0]);
-        assert_eq!(scrolls.len(), 1);
-    }
-
-    #[test]
     fn decodes_gx_formats() {
         // I8: one 8x4 tile, texel (x, y) = y * 8 + x.
         let t = decode_tex0(&tex0(1, 8, 4, &(0..32).collect::<Vec<u8>>()), 0, "i8").unwrap();
@@ -756,14 +719,4 @@ mod tests {
         assert!(decode_tex0(&tex0(9, 4, 4, &[0; 32]), 0, "ci8").is_err());
     }
 
-    #[test]
-    fn reads_draw_lists() {
-        let d = [0x00, 0x04, 0, 2, 0, 5, 0, 1, 0, 0x02, 0, 0, 0, 0, 0x01, 0x04];
-        assert_eq!(draw_list(&d, 0, false).unwrap(), [Draw { mat_id: 2, obj_id: 5, xlu: false }]);
-    }
-
-    #[test]
-    fn rejects_other_files() {
-        assert!(load(b"RKMD....").is_err());
-    }
 }

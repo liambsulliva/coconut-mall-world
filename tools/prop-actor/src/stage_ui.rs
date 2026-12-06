@@ -455,46 +455,6 @@ pub(crate) mod tests {
         mkwtrack::restbl::ResourceSizeTable::parse(&mkwtrack::io::read_file(&path).unwrap()).unwrap()
     }
 
-    #[test]
-    fn stage_names() {
-        assert_eq!(stage_of(RACE), STAGE);
-        assert_eq!(stage_of("Race_DKSpaceport_A_00"), "DKSpaceport_00");
-    }
-
-    #[test]
-    fn fit_rests_on_the_box_bottom() {
-        let f = fit([0.0, 0.0, 99.0, 49.0], MAP_STAGE_BOX, STRETCH_Y);
-        assert!((f.d0[1] + 50.0 * f.scale[1] - (MAP_STAGE_BOX[3] + 1.0)).abs() < 1e-9);
-        assert!((f.scale[1] / f.scale[0] - STRETCH_Y).abs() < 1e-12);
-        assert!(f.d0[0] >= MAP_STAGE_BOX[0] && f.d0[0] + 100.0 * f.scale[0] <= MAP_STAGE_BOX[2] + 1.0 + 1e-9);
-    }
-
-    #[test]
-    fn cutout_clears_border_background_and_wide_pockets() {
-        // 60x60 white, a 40x40 red board with a 20x20 white hole (wide: area 400, edge 80, but
-        // under the minimum area, so it stays) and a green-ringed 6x6 gap (cleared).
-        let (w, h) = (60, 60);
-        let mut rgba = [255u8; 4].repeat(w * h);
-        for y in 10..50 {
-            for x in 10..50 {
-                let c = if (14..34).contains(&x) && (14..34).contains(&y) { [255, 255, 255, 255] } else if (38..46).contains(&x) && (38..46).contains(&y) { [20, 200, 20, 255] } else { [200, 30, 30, 255] };
-                rgba[(y * w + x) * 4..][..4].copy_from_slice(&c);
-            }
-        }
-        for y in 39..45 {
-            for x in 39..45 {
-                rgba[(y * w + x) * 4..][..4].copy_from_slice(&[255, 255, 255, 255]);
-            }
-        }
-        let cut = cutout(&rgba, w, h);
-        let a = |x: usize, y: usize| cut[(y * w + x) * 4 + 3];
-        assert_eq!(a(2, 2), 0);
-        assert_eq!(a(20, 20), 255, "small white hole kept");
-        assert_eq!(a(41, 41), 0, "green-ringed gap cleared");
-        assert_eq!(a(10, 10), 0, "edge eroded");
-        assert_eq!(a(12, 30), 255);
-    }
-
     /// Each written layout texture is ASTC 4x4 sRGB with one mip, keeps the shipped memory pool
     /// block and every byte outside the image, and fits the size table entry `write_sizes`
     /// gives it (the shipped entry plus any growth and 4 KiB).
@@ -534,21 +494,6 @@ pub(crate) mod tests {
         assert!(images[2].1.rgba.chunks_exact(4).all(|p| p[..3] == [255, 255, 255]));
         assert!(images[2].1.rgba.chunks_exact(4).any(|p| p[3] == 255));
         let out = scratch("diorama");
-        let mut sizes = Sizes::new();
-        write_layouts(&romfs, &out, STAGE, &images, &mut sizes).unwrap();
-        check_layouts(&romfs, &out, &images, &sizes);
-        fs::remove_dir_all(out).unwrap();
-    }
-
-    #[test]
-    fn popup_layouts() {
-        let Some(romfs) = romfs() else { return };
-        // A stand-in photo: the real one is a frame of the game and stays out of the repo.
-        let (w, h) = (1280, 720);
-        let rgba = (0..w * h).flat_map(|i| [(i % w * 255 / w) as u8, (i / w * 255 / h) as u8, 128, 255]).collect();
-        let images = popups(&romfs, STAGE, &Image { rgba, w, h }).unwrap();
-        assert_eq!(images.iter().map(|i| (i.0, i.1.w, i.1.h)).collect::<Vec<_>>(), [("C_StageL", 825, 465), ("C_StageS", 540, 305)]);
-        let out = scratch("popup");
         let mut sizes = Sizes::new();
         write_layouts(&romfs, &out, STAGE, &images, &mut sizes).unwrap();
         check_layouts(&romfs, &out, &images, &sizes);

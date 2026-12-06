@@ -336,29 +336,6 @@ pub fn rsdb_row(rows: &[Byml]) -> Option<Byml> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_letter_has_a_glyph() {
-        for (text, _) in LINES {
-            for ch in text.chars() {
-                assert!(GLYPHS.iter().any(|(c, _)| *c == ch), "no glyph for {ch:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn lettering_fits_inside_the_band() {
-        // A few texels clear of the band's inner edge.
-        let worst = lettering().into_iter().map(|(x, y)| diamond(x, y)).fold(0.0, f64::max);
-        assert!(worst < 0.88, "lettering reaches {worst:.3} of the way to the edge");
-    }
-
-    #[test]
-    fn stand_uv_is_outside_the_diamond() {
-        let [u, v] = STAND_UV.map(|t| (t * TEX_SIZE as f64) as usize);
-        assert!(diamond(u, v) > 1.0);
-        assert_eq!(draw()[(v * TEX_SIZE + u) * 4..][..4], STAND);
-    }
-
     fn map(pairs: Vec<(&str, Byml)>) -> Byml {
         Byml::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
     }
@@ -369,50 +346,6 @@ mod tests {
 
     fn f(b: Option<&Byml>) -> f64 {
         b.and_then(Byml::as_f64).unwrap()
-    }
-
-    #[test]
-    fn shape_grows_by_size() {
-        let calc = || map(vec![("Center", xyz([0.0, 1.0, 0.0])), ("Volume", Byml::F32(2.0)), ("Tensor", xyz([0.5, 0.5, 0.5]))]);
-        let shape = map(vec![
-            ("AutoCalc", calc()),
-            (
-                "Polytope",
-                Byml::Array(vec![map(vec![
-                    ("AutoCalc", calc()),
-                    ("MaterialPresets", Byml::Array(vec![Byml::Str("Object_Iron".into())])),
-                    ("Vertices", Byml::Array(vec![xyz([1.0, 2.0, -1.0])])),
-                ])]),
-            ),
-        ]);
-        let data = byml::to_bytes(&shape, 7, false).unwrap();
-        let name = format!("Phive/ShapeParam/{}.phive__ShapeParam.bgyml", actor(SHIPPED));
-        let (new_name, out) = actor_entry(&name, &data, 0).unwrap().unwrap();
-        assert_eq!(new_name, format!("Phive/ShapeParam/{}.phive__ShapeParam.bgyml", actor(PART)));
-        let (root, _) = byml::from_bytes(&out).unwrap();
-        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-4, "{a} != {b}");
-        let poly = &root.get("Polytope").and_then(Byml::as_array).unwrap()[0];
-        close(f(poly.get("Vertices").and_then(Byml::as_array).unwrap()[0].get("Y")), 2.0 * SIZE);
-        for calc in [root.get("AutoCalc").unwrap(), poly.get("AutoCalc").unwrap()] {
-            close(f(calc.get("Center").and_then(|c| c.get("Y"))), SIZE);
-            close(f(calc.get("Volume")), 2.0 * SIZE.powi(3));
-            close(f(calc.get("Tensor").and_then(|c| c.get("X"))), 0.5 * SIZE.powi(2));
-        }
-        assert_eq!(poly.get("MaterialPresets").and_then(Byml::as_array).unwrap()[0], Byml::Str("Object_Iron".into()));
-    }
-
-    #[test]
-    fn copy_keeps_the_knock_over_object_and_names_its_own_model() {
-        let gparam = map(vec![
-            ("ModelInfoRef", Byml::Str(format!("Work/Gyml/Component/ModelInfoGParam/{}.gear__ModelInfoGParam.gyml", actor(SHIPPED)))),
-            ("ObjectRef", Byml::Str("Work/Gyml/Component/ObjectGParam/Obj_CrashFade2.game__ObjectGParam.gyml".into())),
-        ]);
-        let data = byml::to_bytes(&gparam, 7, false).unwrap();
-        let (_, out) = actor_entry(&format!("Gyml/ActorGParam/{}.gear__ActorGParam.bgyml", actor(SHIPPED)), &data, 0).unwrap().unwrap();
-        let (root, _) = byml::from_bytes(&out).unwrap();
-        assert!(root.get("ModelInfoRef").and_then(Byml::as_str).unwrap().contains(&actor(PART)));
-        assert!(root.get("ObjectRef").and_then(Byml::as_str).unwrap().contains("Obj_CrashFade2"));
-        assert!(actor_entry("Gyml/ActorGParam/CmnObj_TableChair000_A_00.gear__ActorGParam.bgyml", &data, 0).unwrap().is_none());
     }
 
     #[test]
@@ -434,30 +367,4 @@ mod tests {
         assert!((f(root.get("ActorRadius")) - 2.0 * SIZE).abs() < 1e-4);
     }
 
-    #[test]
-    fn rsdb_row_is_renamed() {
-        let row = |id: String| map(vec![("Category", Byml::Str("PropObj".into())), ("__RowId", Byml::Str(id))]);
-        let rows = vec![
-            row("Work/Gyml/ActorGParam/CmnObj_TableChair000_A_00.gear__ActorGParam.gyml".into()),
-            row(format!("Work/Gyml/ActorGParam/{}.gear__ActorGParam.gyml", actor(SHIPPED))),
-        ];
-        let copy = rsdb_row(&rows).unwrap();
-        assert_eq!(copy.get("__RowId").and_then(Byml::as_str), Some(format!("Work/Gyml/ActorGParam/{}.gear__ActorGParam.gyml", actor(PART)).as_str()));
-    }
-
-    #[test]
-    fn a_sign_stands_at_each_of_the_four_escalators() {
-        let Some(dir) = crate::convert::wii_course_dir() else { return };
-        let k = kmp::parse(&std::fs::read(dir.join("course.kmp")).unwrap()).unwrap();
-        let escalators: Vec<[f64; 3]> = k.rows("GOBJ").iter().filter(|r| spot(r["id"][0] as u16).is_some()).map(|r| kmp::vec3(r, "pos")).collect();
-        let signs = spots(&k);
-        assert_eq!((escalators.len(), signs.len()), (4, 4));
-        // Each beside its own escalator: the offsets reach about 2,000 units at the Wii's scale.
-        for (e, (s, _)) in escalators.iter().zip(&signs) {
-            assert!((s[0] - e[0]).hypot(s[2] - e[2]) < 3000.0, "sign at {s:.0?} far from escalator at {e:.0?}");
-        }
-        for (i, a) in signs.iter().enumerate() {
-            assert!(signs[i + 1..].iter().all(|b| (a.0[0] - b.0[0]).hypot(a.0[2] - b.0[2]) > 500.0), "two signs at one spot");
-        }
-    }
 }

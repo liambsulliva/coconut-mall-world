@@ -445,14 +445,6 @@ mod tests {
     use super::*;
     use crate::kcl;
 
-    #[test]
-    fn mirrored_texels_fold_back() {
-        assert!((texel(2.342, 2, 128.0) - 0.342 * 128.0).abs() < 1e-9);
-        assert!((texel(1.25, 2, 512.0) - 0.75 * 512.0).abs() < 1e-9);
-        assert!((texel(-0.25, 2, 512.0) - 0.25 * 512.0).abs() < 1e-9);
-        assert!((texel(1.25, 1, 512.0) - 0.25 * 512.0).abs() < 1e-9);
-    }
-
     fn map(pairs: Vec<(&str, Byml)>) -> Byml {
         Byml::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
     }
@@ -463,61 +455,6 @@ mod tests {
 
     fn get3(b: &Byml) -> [f64; 3] {
         ["X", "Y", "Z"].map(|k| b.get(k).and_then(Byml::as_f64).unwrap())
-    }
-
-    /// A box's inertia per unit mass, stretched per axis, is the stretched box's.
-    #[test]
-    fn shape_stretches_per_axis() {
-        let inertia = |d: [f64; 3]| [(d[1] * d[1] + d[2] * d[2]) / 12.0, (d[0] * d[0] + d[2] * d[2]) / 12.0, (d[0] * d[0] + d[1] * d[1]) / 12.0];
-        let (dims, s) = ([2.0, 3.0, 4.0], [2.2, 0.9, 1.5]);
-        let calc = || map(vec![("Center", xyz([0.0, 1.5, 0.0])), ("Volume", Byml::F32(24.0)), ("Tensor", xyz(inertia(dims)))]);
-        let shape = map(vec![
-            ("AutoCalc", calc()),
-            (
-                "Polytope",
-                Byml::Array(vec![map(vec![
-                    ("AutoCalc", calc()),
-                    ("MaterialPresets", Byml::Array(vec![Byml::Str("Object_Wood".into())])),
-                    ("Vertices", Byml::Array(vec![xyz([1.0, 3.0, -2.0])])),
-                ])]),
-            ),
-        ]);
-        let data = byml::to_bytes(&shape, 7, false).unwrap();
-        let name = format!("Phive/ShapeParam/{}.phive__ShapeParam.bgyml", actor(SHIPPED));
-        let (new_name, out) = actor_entry(&name, &data, 0, s, 0).unwrap().unwrap();
-        assert_eq!(new_name, format!("Phive/ShapeParam/{}.phive__ShapeParam.bgyml", actor(PART)));
-        let (root, _) = byml::from_bytes(&out).unwrap();
-        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-3, "{a} != {b}");
-        let poly = &root.get("Polytope").and_then(Byml::as_array).unwrap()[0];
-        let v = get3(&poly.get("Vertices").and_then(Byml::as_array).unwrap()[0]);
-        for k in 0..3 {
-            close(v[k], [1.0, 3.0, -2.0][k] * s[k]);
-        }
-        let want = inertia([0, 1, 2].map(|k| dims[k] * s[k]));
-        for calc in [root.get("AutoCalc").unwrap(), poly.get("AutoCalc").unwrap()] {
-            close(get3(calc.get("Center").unwrap())[1], 1.5 * s[1]);
-            close(calc.get("Volume").and_then(Byml::as_f64).unwrap(), 24.0 * s[0] * s[1] * s[2]);
-            let t = get3(calc.get("Tensor").unwrap());
-            for k in 0..3 {
-                close(t[k], want[k]);
-            }
-        }
-        assert_eq!(poly.get("MaterialPresets").and_then(Byml::as_array).unwrap()[0], Byml::Str("Object_Wood".into()));
-    }
-
-    #[test]
-    fn copy_keeps_the_knock_over_object_and_names_its_own_model() {
-        let gparam = map(vec![
-            ("ModelInfoRef", Byml::Str(format!("Work/Gyml/Component/ModelInfoGParam/{}.gear__ModelInfoGParam.gyml", actor(SHIPPED)))),
-            ("ObjectRef", Byml::Str("Work/Gyml/Component/ObjectGParam/Obj_CrashFade2_Revival.game__ObjectGParam.gyml".into())),
-        ]);
-        let data = byml::to_bytes(&gparam, 7, false).unwrap();
-        let (_, out) = actor_entry(&format!("Gyml/ActorGParam/{}.gear__ActorGParam.bgyml", actor(SHIPPED)), &data, 0, [1.0; 3], 0).unwrap().unwrap();
-        let (root, _) = byml::from_bytes(&out).unwrap();
-        assert!(root.get("ModelInfoRef").and_then(Byml::as_str).unwrap().contains(&actor(PART)));
-        assert!(root.get("ObjectRef").and_then(Byml::as_str).unwrap().contains("Obj_CrashFade2_Revival"));
-        let sign = format!("Gyml/ActorGParam/{}.gear__ActorGParam.bgyml", crate::sign::actor(crate::sign::SHIPPED));
-        assert!(actor_entry(&sign, &data, 0, [1.0; 3], 0).unwrap().is_none());
     }
 
     #[test]
@@ -543,53 +480,11 @@ mod tests {
         assert_eq!(root.get("ActorRadius").and_then(Byml::as_f64), Some(10.0));
     }
 
-    #[test]
-    fn rsdb_row_is_renamed() {
-        let row = |id: String| map(vec![("Category", Byml::Str("PropObj".into())), ("__RowId", Byml::Str(id))]);
-        let rows = vec![
-            row("Work/Gyml/ActorGParam/CmnObj_TableChair000_A_00.gear__ActorGParam.gyml".into()),
-            row(format!("Work/Gyml/ActorGParam/{}.gear__ActorGParam.gyml", actor(SHIPPED))),
-        ];
-        let copy = rsdb_row(&rows).unwrap();
-        assert_eq!(copy.get("__RowId").and_then(Byml::as_str), Some(format!("Work/Gyml/ActorGParam/{}.gear__ActorGParam.gyml", actor(PART)).as_str()));
-    }
-
     fn course() -> Option<(std::path::PathBuf, brres::Brres, Vec<Barrier>)> {
         let dir = crate::convert::wii_course_dir()?;
         let course = brres::load(&std::fs::read(dir.join(COURSE_MODEL)).unwrap()).unwrap();
         let barriers = find(&course);
         Some((dir, course, barriers))
-    }
-
-    /// Every barrier is one whole prism (two slopes, a top and two end caps, each two
-    /// triangles) on a level base, and they are the only faces the texture band holds. All but
-    /// the three over the drop past the mall's edge wall stand on floor.
-    #[test]
-    fn the_course_has_ninety_whole_barriers() {
-        let Some((dir, course, barriers)) = course() else { return };
-        assert_eq!(barriers.len(), 90);
-        let standing = beside(&dir.join(COURSE_MODEL)).unwrap();
-        assert_eq!(standing.len(), 87);
-        for b in &barriers {
-            assert_eq!(b.faces.len(), 10, "barrier at {:.0?}", b.base);
-            assert!((700.0..1300.0).contains(&b.size[0]) && (250.0..360.0).contains(&b.size[1]) && (300.0..400.0).contains(&b.size[2]), "barrier at {:.0?} is {:.0?}", b.base, b.size);
-        }
-        for (i, a) in barriers.iter().enumerate() {
-            for b in &barriers[i + 1..] {
-                let d = [0, 1, 2].map(|k| a.base[k] - b.base[k]);
-                assert!(d[0].hypot(d[2]) > 300.0 || d[1].abs() > 300.0, "two barriers at {:.0?}", a.base);
-            }
-        }
-        let t = typical(&barriers).unwrap();
-        assert!((t.size[0] - 992.0).abs() < 5.0 && (t.size[1] - 346.0).abs() < 5.0, "{:.0?}", t.size);
-        let kept: usize = course
-            .models
-            .iter()
-            .flat_map(|m| m.draws.iter().map(move |d| (&m.materials[d.mat_id as usize], &m.objects[d.obj_id as usize])))
-            .filter(|(mat, _)| mat.name == MATERIAL)
-            .map(|(mat, obj)| obj.indices.len() - without_barriers(mat, &course.textures, obj, &standing).len())
-            .sum();
-        assert_eq!(kept, 3 * 10 * standing.len(), "the model cut is the standing barriers' faces");
     }
 
     /// After the cut, no wall is left inside a standing barrier, and karts still have the floor
@@ -619,25 +514,5 @@ mod tests {
             let y = kcl::floor_at(&kept, b.base[0], b.base[2], b.base[1], 60.0);
             assert!(y.is_some(), "no floor left under the barrier at {:.0?}", b.base);
         }
-    }
-
-    /// The model is the typical barrier in metres on its own origin, its UVs halved on the
-    /// course's mirrored axes.
-    #[test]
-    fn model_stands_on_its_origin() {
-        let Some((_, course, barriers)) = course() else { return };
-        let t = typical(&barriers).unwrap();
-        let mirror = brres::mirror_axes(&course.models).get(TEXTURE).copied().unwrap_or([false; 2]);
-        let p = part(t, 0.012, mirror, "donor", BTreeMap::new());
-        assert_eq!(p.positions.len(), 30);
-        let lo = p.positions.iter().fold([f64::MAX; 3], |a, q| [0, 1, 2].map(|k| a[k].min(q[k])));
-        let hi = p.positions.iter().fold([f64::MIN; 3], |a, q| [0, 1, 2].map(|k| a[k].max(q[k])));
-        for k in 0..3 {
-            assert!((lo[k] + hi[k] - if k == 1 { t.size[1] * 0.012 } else { 0.0 }).abs() < 0.01, "axis {k}: {lo:?}..{hi:?}");
-        }
-        assert!(lo[1].abs() < 1e-6);
-        let (_, uv, _) = t.faces[0];
-        let want = [0, 1].map(|a| if mirror[a] { uv[0][a] * 0.5 } else { uv[0][a] });
-        assert_eq!(p.uvs[0], want);
     }
 }

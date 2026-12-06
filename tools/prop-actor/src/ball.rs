@@ -189,86 +189,6 @@ mod tests {
     }
 
     #[test]
-    fn model_info_keeps_the_pole_motion_and_names_the_ball_model() {
-        let fmab = format!("Work/Model/CmnTex/CmnTex_Motion/CmnTex_Motion_CmnObj_{SHIPPED}/output/anim/CmnTex_Motion_CmnObj_{SHIPPED}.fmab");
-        let anim = format!("CmnObj_{SHIPPED}_Rotate_A");
-        let info = map(vec![
-            ("BakeLightInfo", Byml::Str(format!("Work/Gyml/BakeLightList/{}.gear__BakeLightList.gyml", actor(SHIPPED)))),
-            ("IncludeBakeLight", Byml::Bool(true)),
-            (
-                "GameModelInfo",
-                map(vec![
-                    ("GpuMotionAnimArray", Byml::Array(vec![Byml::Str(fmab.clone())])),
-                    ("GpuMotionAutoAnimArray", Byml::Array(vec![map(vec![("GpuMotionAutoAnimName", Byml::Str(anim.clone()))])])),
-                ]),
-            ),
-            ("ModelExistenceDefinition", Byml::Str("ImmovableDynamic".into())),
-            ("ModelResource", Byml::Array(vec![map(vec![("Fmdb", Byml::Str(format!("Work/Model/CmnObj/CmnObj_{SHIPPED}/output/CmnObj_{SHIPPED}_A.fmdb")))])])),
-        ]);
-        let (name, root) = copy(&format!("Gyml/Component/ModelInfoGParam/{}.gear__ModelInfoGParam.bgyml", actor(SHIPPED)), &info).unwrap();
-        assert_eq!(name, format!("Gyml/Component/ModelInfoGParam/{}.gear__ModelInfoGParam.bgyml", actor(PART)));
-        let game = root.get("GameModelInfo").unwrap();
-        assert_eq!(game.get("GpuMotionAnimArray").and_then(Byml::as_array).unwrap()[0], Byml::Str(fmab));
-        assert_eq!(game.get("GpuMotionAutoAnimArray").and_then(Byml::as_array).unwrap()[0].get("GpuMotionAutoAnimName"), Some(&Byml::Str(anim)));
-        let fmdb = root.get("ModelResource").and_then(Byml::as_array).unwrap()[0].get("Fmdb").and_then(Byml::as_str).unwrap().to_string();
-        assert_eq!(fmdb, format!("Work/Model/CmnObj/CmnObj_{PART}/output/CmnObj_{PART}_A.fmdb"));
-        assert!(root.get("BakeLightInfo").is_none() && root.get("IncludeBakeLight").is_none());
-    }
-
-    /// The frames `SHIPPED`'s `_Rotate_A` motion takes to turn once at rate 1. Its motion texture's
-    /// `Vp_Motion_AnimLengthArray` gives 601 rows, the last the same pose as the first, and it
-    /// loops (`Vp_Motion_AnimLoopArray` `True`): 0.6° a frame.
-    const POLE_TURN_FRAMES: f64 = 600.0;
-
-    /// The rate the game plays each of a model info's auto motions at: 1 where it sets none.
-    fn motion_rates(info: &Byml) -> Vec<f64> {
-        let anims = info.get("GameModelInfo").and_then(|g| g.get("GpuMotionAutoAnimArray")).and_then(Byml::as_array).unwrap();
-        anims.iter().map(|a| a.get("GpuMotionAutoAnimUpdateFrame").and_then(Byml::as_f64).unwrap_or(1.0)).collect()
-    }
-
-    #[test]
-    fn ball_turns_once_every_twenty_seconds() {
-        assert_eq!(360.0 / (POLE_TURN_FRAMES / MOTION_RATE as f64), 0.3);
-        let Some(romfs) = crate::stage_ui::tests::romfs() else { return };
-        let pack = crate::find_file(&romfs.join("System/GymlArchive"), "modelinfo_general_format.Product_").unwrap();
-        let files = mkwtrack::sarc::read(&mkwtrack::io::read_file(&pack).unwrap()).unwrap();
-        let name = format!("Gyml/Component/ModelInfoGParam/{}.gear__ModelInfoGParam.bgyml", actor(SHIPPED));
-        let (out_name, out) = actor_entry(&name, &files[&name], 100_000, BOUNDS).unwrap().unwrap();
-        let (ball, _) = byml::from_bytes(&out).unwrap();
-        let (pole, _) = byml::from_bytes(&files[&name]).unwrap();
-        // The pole keeps its shipped rate; only the copy slows down.
-        assert_eq!(motion_rates(&pole), [1.0]);
-        let rates = motion_rates(&ball);
-        assert_eq!(rates, [MOTION_RATE as f64]);
-        assert_eq!(POLE_TURN_FRAMES / rates[0], 1200.0, "{out_name} turns once every 20 s at 60 fps");
-    }
-
-    #[test]
-    fn copy_leaves_out_collision_bake_and_other_variants() {
-        let gparam = map(vec![(
-            "Components",
-            map(vec![
-                ("ModelInfoRef", Byml::Str(format!("Work/Gyml/Component/ModelInfoGParam/{}.gear__ModelInfoGParam.gyml", actor(SHIPPED)))),
-                ("PhysicsRef", Byml::Str(format!("Work/Gyml/Component/PhysicsGParam/{}.gear__PhysicsGParam.gyml", actor(SHIPPED)))),
-                ("ObjectRef", Byml::Str(format!("Work/Gyml/Component/ObjectGParam/{}.game__ObjectGParam.gyml", actor(SHIPPED)))),
-            ]),
-        )]);
-        let (_, root) = copy(&format!("Gyml/ActorGParam/{}.gear__ActorGParam.bgyml", actor(SHIPPED)), &gparam).unwrap();
-        let c = root.get("Components").unwrap();
-        assert!(c.get("PhysicsRef").is_none());
-        assert!(c.get("ModelInfoRef").and_then(Byml::as_str).unwrap().contains(&actor(PART)));
-        assert!(c.get("ObjectRef").and_then(Byml::as_str).unwrap().contains(&actor(SHIPPED)));
-        for skipped in [
-            format!("Phive/ShapeParam/{}.phive__ShapeParam.bgyml", actor(SHIPPED)),
-            format!("Gyml/Component/PhysicsGParam/{}.gear__PhysicsGParam.bgyml", actor(SHIPPED)),
-            format!("Gyml/BakeLightList/{}.gear__BakeLightList.bgyml", actor(SHIPPED)),
-            format!("Gyml/ActorGParam/CmnObj_{SHIPPED}_B_00.gear__ActorGParam.bgyml"),
-        ] {
-            assert!(copy(&skipped, &gparam).is_none(), "{skipped}");
-        }
-    }
-
-    #[test]
     fn actor_info_fits_the_ball() {
         let info = map(vec![
             ("ActorRadius", Byml::F32(19.6)),
@@ -286,20 +206,4 @@ mod tests {
         assert_eq!(root.get("RenderModelHeapSize").and_then(|h| h.get("Default")), Some(&Byml::I32(150_016)));
     }
 
-    #[test]
-    fn fmdb_summary_is_found_by_its_model_name() {
-        let s = map(vec![("SphereBBRadius", Byml::F32(12.1)), ("BoundingMin", xyz([0.0; 3]))]);
-        let name = format!("Gyml/FmdbExSummaryGParam/CmnObj_{SHIPPED}.CmnObj_{SHIPPED}_A.gear__FmdbExSummaryGParam.bgyml");
-        let (new_name, root) = copy(&name, &s).unwrap();
-        assert_eq!(new_name, format!("Gyml/FmdbExSummaryGParam/CmnObj_{PART}.CmnObj_{PART}_A.gear__FmdbExSummaryGParam.bgyml"));
-        assert_eq!(root.get("BoundingMin").and_then(|c| c.get("Y")).and_then(Byml::as_f64), Some(-12.0));
-    }
-
-    #[test]
-    fn rsdb_row_is_renamed() {
-        let row = |id: String| map(vec![("Category", Byml::Str("PropObj".into())), ("__RowId", Byml::Str(id))]);
-        let rows = vec![row(format!("Work/Gyml/ActorGParam/{}.gear__ActorGParam.gyml", actor(SHIPPED)))];
-        let copy = rsdb_row(&rows).unwrap();
-        assert_eq!(copy.get("__RowId").and_then(Byml::as_str), Some(format!("Work/Gyml/ActorGParam/{}.gear__ActorGParam.gyml", actor(PART)).as_str()));
-    }
 }

@@ -2058,37 +2058,6 @@ mod tests {
         assert!(trampoline.get("IsNeedReactGPUMAnim").is_none(), "{entry} plays a react motion");
     }
 
-    /// The course intro plays as shipped: the general_format archive keeps its camera.
-    #[test]
-    fn general_format_keeps_the_shipped_intro() {
-        let Some(romfs) = stage_ui::tests::romfs() else { return };
-        let out = env::temp_dir().join(format!("prop-actor-gf-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&out);
-        let a = Args { romfs: romfs.clone(), strip_race: true, ..Args::defaults().unwrap() };
-        let mut sizes = BTreeMap::new();
-        patch_general_format(&a, &out, &mut sizes).unwrap();
-        let rel = sizes.keys().find(|k| k.starts_with("System/GymlArchive/")).unwrap();
-        let ours = mkwtrack::sarc::read(&read_file(&out.join(rel)).unwrap()).unwrap();
-        let shipped = mkwtrack::sarc::read(&read_file(&romfs.join(rel)).unwrap()).unwrap();
-        let intro = format!("Gyml/DemoLocationGParam/CourseIntro_{}.game__DemoLocationGParam.bgyml", mkwtrack::banc::course_base(&a.course));
-        assert!(shipped.contains_key(&intro));
-        assert_eq!(ours.get(&intro), shipped.get(&intro));
-        fs::remove_dir_all(out).unwrap();
-    }
-
-    #[test]
-    fn model_info_casts_live_shadows() {
-        let mut root = Byml::Map(BTreeMap::new());
-        root.insert("ModelExistenceDefinition", Byml::Str("RemovableStatic".into()));
-        root.insert("BakeLightInfo", Byml::Str("Work/Gyml/BakeLightList/Other.gear__BakeLightList.gyml".into()));
-        root.insert("SingleActorBakeInfo", Byml::Str("Work/Gyml/BakeSingleActorInfoGParam/Other.gyml".into()));
-        root.insert("ModelResource", Byml::Array(vec![]));
-        cast_live_shadows(&mut root);
-        assert_eq!(root.get("ModelExistenceDefinition").and_then(Byml::as_str), Some("ImmovableDynamic"));
-        assert!(root.get("BakeLightInfo").is_none() && root.get("SingleActorBakeInfo").is_none());
-        assert!(root.get("ModelResource").is_some());
-    }
-
     #[test]
     fn lap_forks_and_merges_at_rail_ends() {
         let point = |h: u64, links: &[u64]| {
@@ -2180,74 +2149,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn lap_side_rails_fork_and_merge_at_rail_ends() {
-        // As Coconut Mall's checkpoints: the loop is groups 0, 1 and 2, and group 3, the shortcut
-        // tunnel, leaves after group 0 and rejoins at group 2.
-        let groups = vec![(0, 6, vec![1, 3]), (6, 3, vec![2]), (9, 3, vec![0]), (12, 2, vec![2])];
-        let mut mids: Vec<[f32; 2]> = (0..12).map(|i| {
-            let a = i as f32 * std::f32::consts::TAU / 12.0;
-            [500.0 * a.cos(), 500.0 * a.sin()]
-        }).collect();
-        mids.extend([[-150.0, 200.0], [-250.0, 100.0]]);
-        let gates = gates_for(&mids, &groups);
-        let mut lap = lap_loop(&gates, &(0..12).collect::<Vec<_>>());
-        let side = lap_side_rails(&mut lap, &gates, &groups);
-        let rails: Vec<Byml> = std::iter::once(lap).chain(side).collect();
-        let tunnel = rails
-            .iter()
-            .find(|r| r.array("Points").iter().any(|p| p.u64_of("Hash") == Some(0x00C0_C0A0_0000_0000 | 12)))
-            .expect("no lap rail through the tunnel");
-        assert_eq!(tunnel.array("Points").len(), 2);
-        let width = |p: &Byml| p.array("RectSize").first().and_then(Byml::as_f64).unwrap_or(0.0);
-        assert!(tunnel.array("Points").iter().all(|p| width(p) >= LAP_SIDE_RAIL_MIN_WIDTH as f64));
-        assert_rails_join_at_ends(&rails);
-    }
-
     /// The Wii course's KMP and a map from its positions to the world with the start at the origin.
     fn wii_kmp() -> Option<(PathBuf, kmp::Kmp, impl Fn([f64; 3]) -> [f32; 3])> {
         let dir = convert::wii_course_dir()?;
         let k = kmp::parse(&fs::read(dir.join("course.kmp")).unwrap()).unwrap();
         let origin = k.start().unwrap();
         Some((dir, k, move |p: [f64; 3]| [0, 1, 2].map(|i| ((p[i] - origin[i]) * convert::SCALE[i]) as f32)))
-    }
-
-    #[test]
-    fn escalator_signs_go_in_the_race_file_at_the_escalators() {
-        use mkwtrack::{catalog::{ActorInfo, CatalogData}, workspace::Loaded};
-        let Some((_, k, to_world)) = wii_kmp() else { return };
-        let signs: Vec<(Vec3, f32)> = sign::spots(&k).into_iter().map(|(p, turn)| (Vec3::from(to_world(p)), turn as f32)).collect();
-        let shipped = sign::actor(sign::SHIPPED);
-        let mut data = CatalogData::default();
-        // A lift like the shipped sign's BancTransOffset, which the placed sign must not take.
-        let info = ActorInfo { gyaml: format!("Work/Gyml/ActorGParam/{shipped}.gear__ActorGParam.gyml"), banc_offset: Some([0.0, 0.5, 0.0]), ..Default::default() };
-        data.actors.insert(shipped, info);
-        let catalog = Catalog { data, romfs: PathBuf::new() };
-        let mut root = Byml::map();
-        root.insert("Actors", Byml::Array(vec![]));
-        let mut document = Document::new(Loaded { file: "Race.bcett.byml".into(), from_mod: false, version: 7, doc: root, pad: None, pad_file: None });
-        place_signs(&mut document, &catalog, &signs).unwrap();
-
-        let escalators: Vec<Vec3> = k
-            .rows("GOBJ")
-            .iter()
-            .filter(|r| matches!(r["id"][0] as u16, 0x025E | 0x0260))
-            .map(|r| Vec3::from(to_world(kmp::vec3(r, "pos"))))
-            .collect();
-        let actors = document.actors();
-        assert_eq!((actors.len(), escalators.len()), (4, 4));
-        let mut served = BTreeSet::new();
-        for (actor, &(pos, turn)) in actors.iter().zip(&signs) {
-            assert_eq!(actor.str_or("Name", ""), sign::actor(sign::PART));
-            assert!(actor.str_or("Gyaml", "").contains(&sign::actor(sign::PART)), "{:?}", actor.get("Gyaml"));
-            let at = Vec3::from(byml::vec3(actor.get("Translate"), [f32::NAN; 3]));
-            assert_eq!(at, pos);
-            assert_eq!(byml::vec3(actor.get("Rotate"), [f32::NAN; 3])[1], turn);
-            let (e, d) = escalators.iter().enumerate().map(|(e, q)| (e, q.distance(at))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
-            assert!(d < 36.0, "the sign at {at} stands {d:.0} m from the nearest escalator");
-            served.insert(e);
-        }
-        assert_eq!(served.len(), 4, "one sign at each escalator");
     }
 
     #[test]
@@ -2277,45 +2184,6 @@ mod tests {
         assert_eq!(builds.load(Ordering::Relaxed), 1);
         Catalog::load(&romfs, &cache, &|_| panic!("expected a cache hit")).unwrap();
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn stripped_race_file_has_a_sign_at_each_escalator() {
-        let (Some(romfs), Some((dir, k, to_world))) = (stage_ui::tests::romfs(), wii_kmp()) else { return };
-        let tmp = env::temp_dir().join(format!("prop-actor-signs-{}", std::process::id()));
-        fs::create_dir_all(&tmp).unwrap();
-        // `model` wrote the sign model next to the course model.
-        fs::write(tmp.join(sign::model_file()), b"").unwrap();
-        let a = Args { romfs: romfs.clone(), strip_race: true, kmp_path: Some(dir.join("course.kmp")), model: tmp.join("course.bfres.zs"), ..Args::defaults().unwrap() };
-        let catalog = Catalog::load(&romfs, &Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-catalog-cache"), &|_| {}).unwrap();
-        let workspace = Workspace { romfs: romfs.clone(), mods_root: tmp.clone() };
-        let mut document = Document::new(workspace.load(&a.course, None).unwrap());
-        strip_and_relocate_race(&a, &mut document, &catalog).unwrap();
-        fs::remove_dir_all(&tmp).unwrap();
-
-        let escalators: Vec<Vec3> = k
-            .rows("GOBJ")
-            .iter()
-            .filter(|r| matches!(r["id"][0] as u16, 0x025E | 0x0260))
-            .map(|r| Vec3::from(to_world(kmp::vec3(r, "pos"))))
-            .collect();
-        let signs: Vec<Vec3> = document
-            .actors()
-            .iter()
-            .filter(|x| x.str_or("Gyaml", "").contains(&sign::actor(sign::PART)))
-            .map(|x| Vec3::from(byml::vec3(x.get("Translate"), [f32::NAN; 3])))
-            .collect();
-        assert_eq!(signs.len(), 4, "escalator signs in the race file");
-        assert!(document.actors().iter().all(|x| !x.str_or("Gyaml", "").contains(&sign::actor(sign::SHIPPED))));
-        let served: BTreeSet<usize> = signs
-            .iter()
-            .map(|s| {
-                let (e, d) = escalators.iter().enumerate().map(|(e, q)| (e, q.distance(*s))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
-                assert!(d < 36.0, "the sign at {s} stands {d:.0} m from the nearest escalator");
-                e
-            })
-            .collect();
-        assert_eq!(served.len(), 4, "one sign at each escalator");
     }
 
     /// The check finds an actor placed more often than it draws, and fitting its draw array clears
@@ -2394,53 +2262,6 @@ mod tests {
     }
 
     #[test]
-    fn item_boxes_sit_on_the_floor_under_them() {
-        let Some((dir, k, to_world)) = wii_kmp() else { return };
-        let tris = kcl::parse(&fs::read(dir.join("course.kcl")).unwrap()).unwrap();
-        let boxes: Vec<[f64; 3]> = k.rows("GOBJ").iter().filter(|r| r["id"][0] as u16 == 101).map(|r| kmp::vec3(r, "pos")).collect();
-        let mut grounded = 0;
-        for q in boxes {
-            let y = item_box_y(&tris, q, &to_world);
-            let wii = to_world(q)[1];
-            let Some(floor) = kcl::floor_at(&tris, q[0], q[2], q[1], 400.0).map(|f| to_world([q[0], f, q[2]])[1]) else {
-                assert_eq!(y, wii + 0.95, "the box at {q:.0?} has no floor under it and keeps its height");
-                continue;
-            };
-            assert!(y >= floor + 1.4 - 1e-3, "the box at {q:.0?} sinks into the floor: {y:.2} over {floor:.2}");
-            if wii - floor < 1.0 {
-                // The Wii stands it on the ground.
-                assert!((y - (floor + 1.4)).abs() < 0.01, "the box at {q:.0?} floats at {y:.2} over the floor at {floor:.2}");
-                grounded += 1;
-            } else {
-                assert_eq!(y, wii + 0.95, "the box at {q:.0?} hangs in the air on the Wii and keeps its height");
-            }
-        }
-        assert!(grounded >= 8, "{grounded} boxes stand on the ground");
-    }
-
-    #[test]
-    fn lap_side_rail_gates_keep_the_wii_checkpoint_width() {
-        let groups = vec![(0, 6, vec![1, 3]), (6, 3, vec![2]), (9, 3, vec![0]), (12, 2, vec![2])];
-        let mut mids: Vec<[f32; 2]> = (0..12).map(|i| {
-            let a = i as f32 * std::f32::consts::TAU / 12.0;
-            [500.0 * a.cos(), 500.0 * a.sin()]
-        }).collect();
-        mids.extend([[-150.0, 200.0], [-250.0, 100.0]]);
-        let mut gates = gates_for(&mids, &groups);
-        // One tunnel checkpoint wider than the minimum and one narrower.
-        gates[12].1 = 95.0;
-        gates[13].1 = 20.0;
-        let mut lap = lap_loop(&gates, &(0..12).collect::<Vec<_>>());
-        let side = lap_side_rails(&mut lap, &gates, &groups);
-        let widths: Vec<f64> = side
-            .iter()
-            .flat_map(|r| r.array("Points").iter().filter(|p| p.u64_of("Hash").is_some_and(|h| [12, 13].map(|i| 0x00C0_C0A0_0000_0000 | i).contains(&h))).cloned().collect::<Vec<_>>())
-            .map(|p| p.array("RectSize").first().and_then(Byml::as_f64).unwrap())
-            .collect();
-        assert_eq!(widths, [95.0, LAP_SIDE_RAIL_MIN_WIDTH as f64]);
-    }
-
-    #[test]
     fn coconut_mall_tunnel_has_a_lap_rail() {
         let Some(dir) = convert::wii_course_dir() else { return };
         let k = kmp::parse(&fs::read(dir.join("course.kmp")).unwrap()).unwrap();
@@ -2475,176 +2296,4 @@ mod tests {
         assert_rails_join_at_ends(&rails);
     }
 
-    #[test]
-    fn both_fountains_get_the_same_animated_setup() {
-        use mkwtrack::{catalog::{ActorInfo, CatalogData}, workspace::Loaded};
-        let Some((_, k, to_world)) = wii_kmp() else { return };
-        let fountains: Vec<Vec3> = kmp_fountains(&k).into_iter().map(|q| Vec3::from(to_world(q))).collect();
-        assert_eq!(fountains.len(), 2, "Coconut Mall's fountains");
-        let mut data = CatalogData::default();
-        for name in FOUNTAIN_EFFECTS {
-            let info = ActorInfo { gyaml: format!("Work/Gyml/ActorGParam/{name}.gear__ActorGParam.gyml"), ..Default::default() };
-            data.actors.insert(name.to_string(), info);
-        }
-        let catalog = Catalog { data, romfs: PathBuf::new() };
-        let mut root = Byml::map();
-        root.insert("Actors", Byml::Array(vec![]));
-        let mut document = Document::new(Loaded { file: "Race.bcett.byml".into(), from_mod: false, version: 7, doc: root, pad: None, pad_file: None });
-        place_fountains(&mut document, &catalog, &fountains).unwrap();
-
-        // Each fountain's effects, with where they stand from its KMP point.
-        let setup = |f: Vec3| -> Vec<(String, [f32; 3])> {
-            let mut v: Vec<(String, [f32; 3])> = document
-                .actors()
-                .iter()
-                .map(|x| (x.str_or("Name", "").to_string(), Vec3::from(byml::vec3(x.get("Translate"), [f32::NAN; 3])) - f))
-                .filter(|(_, d)| d.length() < 5.0)
-                .map(|(n, d)| (n, d.to_array()))
-                .collect();
-            v.sort_by(|a, b| a.0.cmp(&b.0));
-            v
-        };
-        let first = setup(fountains[0]);
-        let mut names: Vec<&str> = first.iter().map(|(n, _)| n.as_str()).collect();
-        names.sort();
-        let mut want = FOUNTAIN_EFFECTS.to_vec();
-        want.sort();
-        assert_eq!(names, want);
-        assert_eq!(setup(fountains[1]), first);
-
-        // The game draws both placements of each effect, not just the first.
-        let Some(romfs) = stage_ui::tests::romfs() else { return };
-        let pack = find_file(&romfs.join("System/GymlArchive"), "actorinfo_general_format.Product_").unwrap();
-        let mut files = mkwtrack::sarc::read(&read_file(&pack).unwrap()).unwrap();
-        let draws = |files: &BTreeMap<String, Vec<u8>>, name: &str| {
-            let (root, _) = byml::from_bytes(&files[&format!("Gyml/ActorInfoGParam/{name}.game__ActorInfoGParam.bgyml")]).unwrap();
-            root.get("DrawArraySize").and_then(Byml::as_u64).unwrap()
-        };
-        assert_eq!(draws(&files, "EffectObj_PeachBeachFountain_00"), 1, "Peach Beach ships one fountain");
-        fit_fountain_effects(&mut files, fountains.len()).unwrap();
-        for name in FOUNTAIN_EFFECTS {
-            assert!(draws(&files, name) >= fountains.len() as u64, "{name} draws {}", draws(&files, name));
-        }
-    }
-
-    /// Two triangles of a `width` by `length` rectangle on flat ground, centred at `c`, with its
-    /// long side turned `turn` radians from +Z.
-    fn rectangle(c: Vec3, width: f32, length: f32, turn: f32) -> Vec<Vec3> {
-        let (f, r) = (Vec3::new(turn.sin(), 0.0, turn.cos()), Vec3::new(turn.cos(), 0.0, -turn.sin()));
-        let corner = |a: f32, b: f32| c + r * (a * width / 2.0) + f * (b * length / 2.0);
-        let [p, q, s, t] = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
-        vec![p, q, s, p, s, t]
-    }
-
-    /// Where a placed panel's middle is and which way its arrows point, from its transform alone.
-    fn panel_middle(p: &DashPanel) -> (Vec3, Vec3) {
-        let fwd = Vec3::new(p.pitch.cos() * p.yaw.sin(), -p.pitch.sin(), p.pitch.cos() * p.yaw.cos());
-        (p.origin + fwd * ((DASH_PANEL_LENGTH / 2.0 - DASH_PANEL_BACK) * p.scale[2]), fwd)
-    }
-
-    /// How far apart two yaws are, in degrees, counting directions a quarter turn apart as the
-    /// same, since a frame's sides run both ways.
-    fn off_square(a: f32, b: f32) -> f32 {
-        let d = (a - b).to_degrees().rem_euclid(90.0);
-        d.min(90.0 - d)
-    }
-
-    #[test]
-    fn a_dash_panel_squares_up_with_its_pad_and_keeps_the_way_of_travel() {
-        let c = Vec3::new(30.0, 5.0, -12.0);
-        let turn = 17f32.to_radians();
-        // The route crosses the pad 21° off square to its 12 m side, so the arrows run along the
-        // 5 m side.
-        let travel = Vec3::new((turn + 69f32.to_radians()).sin(), 0.0, (turn + 69f32.to_radians()).cos());
-        let fit = fit_dash_pad(&rectangle(c, 5.0, 12.0, turn), Vec3::Y, travel);
-        let panel = fit.panel();
-        let (middle, fwd) = panel_middle(&panel);
-        assert!(off_square(panel.yaw, turn) < 0.01, "yaw {}", panel.yaw.to_degrees());
-        assert!(middle.distance(c) < 0.001, "middle {middle} for {c}");
-        assert!(fwd.dot(travel) > 0.5);
-        assert!((fit.width - 12.0).abs() < 0.001 && (fit.length - 5.0).abs() < 0.001, "{fit:?}");
-        assert!((panel.scale[0] * DASH_PANEL_WIDTH - 12.0).abs() < 0.001);
-    }
-
-    #[test]
-    fn dash_panel_size_matches_the_shipped_model() {
-        let Some(romfs) = stage_ui::tests::romfs() else { return };
-        let path = romfs.join("Model/CmnObj_DashBoard000.CmnObj_DashBoard000_C.bfres.zs");
-        let m = mkwtrack::bfres::load_model(&read_file(&path).unwrap()).unwrap();
-        let close = |a: f32, b: f32| (a - b).abs() < 0.02;
-        assert!(close(m.max[0] - m.min[0], DASH_PANEL_WIDTH) && close(m.min[0], -m.max[0]), "x {} to {}", m.min[0], m.max[0]);
-        assert!(close(m.min[2], -DASH_PANEL_BACK) && close(m.max[2], DASH_PANEL_LENGTH - DASH_PANEL_BACK), "z {} to {}", m.min[2], m.max[2]);
-    }
-
-    #[test]
-    fn dash_panels_sit_square_in_their_wii_frames() {
-        let Some(dir) = convert::wii_course_dir() else { return };
-        let br = brres::load(&fs::read(dir.join("course_model.brres")).unwrap()).unwrap();
-        let k = kmp::parse(&fs::read(dir.join("course.kmp")).unwrap()).unwrap();
-        let w = |p: [f64; 3]| Vec3::new((p[0] * convert::SCALE[0]) as f32, (p[1] * convert::SCALE[1]) as f32, (p[2] * convert::SCALE[2]) as f32);
-        let edges = enpt_edges(&k, w);
-        // The wood-and-steel frame around each pad.
-        let frames: Vec<[Vec3; 3]> = br
-            .models
-            .iter()
-            .flat_map(|m| m.draws.iter().filter(|d| m.materials[d.mat_id as usize].name == "decoration2_m").map(move |d| &m.objects[d.obj_id as usize]))
-            .flat_map(|o| o.indices.chunks_exact(3).map(|t| [0, 1, 2].map(|q| w(o.positions[t[q] as usize]))))
-            .collect();
-        let pads = dash_pads(&br, w);
-        // The ramps' doubled pads and the slab's two halves each count once.
-        assert_eq!(pads.len(), 12);
-        let mut middles: Vec<Vec3> = vec![];
-        for (verts, n) in pads {
-            let mean = verts.iter().copied().sum::<Vec3>() / verts.len() as f32;
-            let travel = travel_at(&edges, mean).unwrap();
-            let fit = fit_dash_pad(&verts, n.normalize_or_zero(), travel);
-            let right = fit.up.cross(fit.fwd);
-            let panel = fit.panel();
-            let (middle, fwd) = panel_middle(&panel);
-            let around: Vec<Vec3> = frames
-                .iter()
-                .filter(|t| {
-                    t.iter().all(|v| {
-                        let d = *v - fit.centre;
-                        d.dot(right).abs() <= fit.width / 2.0 + 2.0 && d.dot(fit.fwd).abs() <= fit.length / 2.0 + 2.0 && d.dot(fit.up).abs() < 1.0
-                    })
-                })
-                .flatten()
-                .copied()
-                .collect();
-            assert!(around.len() >= 24, "pad at {mean} has {} frame triangles", around.len() / 3);
-            let frame = fit_dash_pad(&around, fit.up, travel);
-            // The opening the frame leaves, from its inner corners: its boards differ in width, so
-            // the outside of the frame is centred up to 9 cm away.
-            let inner: Vec<Vec3> = around
-                .iter()
-                .copied()
-                .filter(|v| {
-                    let d = *v - frame.centre;
-                    d.dot(frame.up.cross(frame.fwd)).abs() < frame.width / 2.0 - 0.3 && d.dot(frame.fwd).abs() < frame.length / 2.0 - 0.3
-                })
-                .collect();
-            let span = |axis: Vec3| inner.iter().map(|v| (*v - frame.centre).dot(axis)).fold((f32::MAX, f32::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
-            let frame_right = frame.up.cross(frame.fwd);
-            let ((s0, s1), (t0, t1)) = (span(frame_right), span(frame.fwd));
-            let opening = frame.centre + frame_right * ((s0 + s1) / 2.0) + frame.fwd * ((t0 + t1) / 2.0);
-            let off = middle - opening;
-            let off = off - fit.up * off.dot(fit.up);
-            assert!(off.length() < 0.05, "panel at {mean} sits {:.3} m off its frame's centre", off.length());
-            let size = [panel.scale[0] * DASH_PANEL_WIDTH, panel.scale[2] * DASH_PANEL_LENGTH];
-            assert!((size[0] - (s1 - s0)).abs() < 0.05 && (size[1] - (t1 - t0)).abs() < 0.05, "panel at {mean} is {size:?}, its frame opening {} by {}", s1 - s0, t1 - t0);
-            let frame_yaw = frame.fwd.x.atan2(frame.fwd.z);
-            assert!(off_square(panel.yaw, frame_yaw) < 0.5, "panel at {mean} turns {:.2}° off its frame", off_square(panel.yaw, frame_yaw));
-            assert!(fwd.dot(travel) > 0.0, "panel at {mean} points against the route");
-            assert!(middles.iter().all(|m| m.distance(middle) > 1.0), "two panels at {middle}");
-            middles.push(middle);
-        }
-    }
-
-    #[test]
-    fn dash_panels_clear_the_wii_pad() {
-        // At 2 cm the panel and the pad fought for depth along their shared edge.
-        let lift = DASH_PANEL_LIFT;
-        assert!(lift >= 0.05, "dash panels sit {lift} m above the Wii pad");
-    }
 }

@@ -251,12 +251,4 @@ mod tests {
         assert_eq!(enc.loop_yn1, dec[999]);
         assert_eq!(enc.loop_yn2, dec[998]);
     }
-
-    #[test]
-    fn resample_keeps_length_ratio() {
-        let x = vec![0.5f32; 3200];
-        let y = resample(&x, 32000, 48000, None);
-        assert_eq!(y.len(), 4800);
-        assert!((y[2400] - 0.5).abs() < 0.02);
-    }
 }

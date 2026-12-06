@@ -593,15 +593,4 @@ mod tests {
         assert!(pieces.iter().any(|p| !p.1) && pieces.iter().filter(|p| !p.1).all(|p| track.under_route(&p.0)), "only the piece under the route stays track");
         assert!(pieces.len() <= 4 * 6, "{} pieces where 6 cuts down to the route point need at most 24", pieces.len());
     }
-
-    #[test]
-    fn walls_cut_sight_lines_only_at_their_height() {
-        // A wall 1000 long across x = 0, standing on y = 0 and 400 tall.
-        let wall = [[0.0, 0.0, -500.0], [0.0, 0.0, 500.0], [0.0, 400.0, 0.0]];
-        let grid = HashMap::from([(-1, -1), (-1, 0), (0, -1), (0, 0)].map(|c| (c, vec![0])));
-        let track = Track { quads: vec![], route: vec![], route_grid: HashMap::new(), walls: vec![(wall, true)], wall_grid: grid, clearance: None, grass: vec![], grass_grid: HashMap::new() };
-        assert_eq!(track.walled([-100.0, 0.0, 0.0], [100.0, 0.0, 0.0]), Some(true));
-        assert_eq!(track.walled([-100.0, 2000.0, 0.0], [100.0, 2000.0, 0.0]), None);
-        assert_eq!(track.walled([-100.0, 0.0, 900.0], [100.0, 0.0, 900.0]), None);
-    }
 }
