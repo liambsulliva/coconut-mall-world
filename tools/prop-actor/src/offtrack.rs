@@ -253,7 +253,11 @@ impl Track {
     /// How far floor point `p` lies from the nearest route point on its level in plan, if one
     /// lies within `r`.
     pub fn route_gap(&self, p: [f64; 3], r: f64) -> f64 {
-        self.route_near(p[0], p[2], r).filter(|q| (q[1] - p[1]).abs() <= LEVEL).map(|q| (q[0] - p[0]).hypot(q[2] - p[2])).fold(f64::MAX, f64::min)
+        self.route_near(p[0], p[2], r)
+            .filter(|q| (q[1] - p[1]).abs() <= LEVEL)
+            .map(|q| (q[0] - p[0]).hypot(q[2] - p[2]))
+            .filter(|&d| d <= r)
+            .fold(f64::MAX, f64::min)
     }
 
     fn near_rail(&self, v: &[[f64; 3]; 3]) -> bool {
@@ -393,34 +397,57 @@ impl Track {
         }
         let m = |a: usize, b: usize| [0, 1, 2].map(|k| (v[a][k] + v[b][k]) / 2.0);
         let (m01, m12, m20) = (m(0, 1), m(1, 2), m(2, 0));
-        for t in [[v[0], m01, m20], [m01, v[1], m12], [m20, m12, v[2]], [m01, m12, m20]] {
+        let quarters = [[v[0], m01, m20], [m01, v[1], m12], [m20, m12, v[2]], [m01, m12, m20]];
+        let start = out.len();
+        for t in quarters {
             self.split_into(t, cache, is_off, out);
+        }
+        // Four quarters that each came back whole and all the same are the triangle itself: every
+        // face costs the game memory to load.
+        let pieces = &out[start..];
+        if pieces.len() == 4 && pieces.iter().zip(&quarters).all(|(p, q)| p.0 == *q && p.1 == pieces[0].1) {
+            let off = pieces[0].1;
+            out.truncate(start);
+            out.push((v, off));
         }
     }
 
-    /// Rectangle `[x0, z0, x1, z1]` at height `y` cut the same way, into rectangles off the track
-    /// (true) or not.
-    pub fn split_rect(&self, r: [f64; 4], y: f64, cache: &mut HashMap<[i64; 3], bool>) -> Vec<([f64; 4], bool)> {
+    /// Rectangle `[x0, z0, x1, z1]` at height `y` cut the same way, with `is_off` judging each
+    /// point.
+    pub fn split_rect(&self, r: [f64; 4], y: f64, cache: &mut HashMap<[i64; 3], bool>, is_off: &dyn Fn([f64; 3]) -> bool) -> Vec<([f64; 4], bool)> {
         let mut out = vec![];
-        let mut stack = vec![r];
-        while let Some([x0, z0, x1, z1]) = stack.pop() {
-            let mut offs = 0;
-            for i in 0..=4 {
-                for j in 0..=4 {
-                    let p = [x0 + (x1 - x0) * i as f64 / 4.0, y, z0 + (z1 - z0) * j as f64 / 4.0];
-                    let key = p.map(|x| (x * 4.0).round() as i64);
-                    offs += *cache.entry(key).or_insert_with(|| self.is_off(p)) as usize;
-                }
-            }
-            let near_rail = offs == 25 && [[[x0, y, z0], [x1, y, z0], [x1, y, z1]], [[x0, y, z0], [x1, y, z1], [x0, y, z1]]].iter().any(|t| self.near_rail(t));
-            if offs == 0 || (offs == 25 && !near_rail) || (x1 - x0).max(z1 - z0) <= MIN_GROUND_PIECE {
-                out.push(([x0, z0, x1, z1], offs == 25 && !near_rail));
-                continue;
-            }
-            let (xm, zm) = ((x0 + x1) / 2.0, (z0 + z1) / 2.0);
-            stack.extend([[x0, z0, xm, zm], [xm, z0, x1, zm], [x0, zm, xm, z1], [xm, zm, x1, z1]]);
-        }
+        self.split_rect_into(r, y, cache, is_off, &mut out);
         out
+    }
+
+    fn split_rect_into(&self, r: [f64; 4], y: f64, cache: &mut HashMap<[i64; 3], bool>, is_off: &dyn Fn([f64; 3]) -> bool, out: &mut Vec<([f64; 4], bool)>) {
+        let [x0, z0, x1, z1] = r;
+        let mut offs = 0;
+        for i in 0..=4 {
+            for j in 0..=4 {
+                let p = [x0 + (x1 - x0) * i as f64 / 4.0, y, z0 + (z1 - z0) * j as f64 / 4.0];
+                let key = p.map(|x| (x * 4.0).round() as i64);
+                offs += *cache.entry(key).or_insert_with(|| is_off(p)) as usize;
+            }
+        }
+        let near_rail = offs == 25 && [[[x0, y, z0], [x1, y, z0], [x1, y, z1]], [[x0, y, z0], [x1, y, z1], [x0, y, z1]]].iter().any(|t| self.near_rail(t));
+        if offs == 0 || (offs == 25 && !near_rail) || (x1 - x0).max(z1 - z0) <= MIN_GROUND_PIECE {
+            out.push((r, offs == 25 && !near_rail));
+            return;
+        }
+        let (xm, zm) = ((x0 + x1) / 2.0, (z0 + z1) / 2.0);
+        let quarters = [[x0, z0, xm, zm], [xm, z0, x1, zm], [x0, zm, xm, z1], [xm, zm, x1, z1]];
+        let start = out.len();
+        for q in quarters {
+            self.split_rect_into(q, y, cache, is_off, out);
+        }
+        // As in `split_into`: four whole quarters that all agree are the rectangle itself.
+        let pieces = &out[start..];
+        if pieces.len() == 4 && pieces.iter().zip(&quarters).all(|(p, q)| p.0 == *q && p.1 == pieces[0].1) {
+            let off = pieces[0].1;
+            out.truncate(start);
+            out.push((r, off));
+        }
     }
 }
 
@@ -547,6 +574,22 @@ pub fn wall_behind(t: &kcl::Triangle, landing: &Landing) -> Behind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A floor wholly off the track that a route point stands over is cut only where it must be,
+    /// round that point: the rest comes back in as few pieces as the cuts allow, every face
+    /// costing the game memory to load.
+    #[test]
+    fn a_split_keeps_whole_what_needs_no_cut() {
+        let route = vec![[100.0, 0.0, 100.0]];
+        let route_grid = HashMap::from([(cell(100.0, 100.0), vec![0])]);
+        let track = Track { quads: vec![], route, route_grid, walls: vec![], wall_grid: HashMap::new(), clearance: None, grass: vec![], grass_grid: HashMap::new() };
+        let v = [[0.0, 0.0, 0.0], [0.0, 0.0, 20000.0], [20000.0, 0.0, 0.0]];
+        let pieces = track.split_by(v, &mut HashMap::new(), &|_| true);
+        let area = |v: &[[f64; 3]; 3]| ((v[1][0] - v[0][0]) * (v[2][2] - v[0][2]) - (v[2][0] - v[0][0]) * (v[1][2] - v[0][2])).abs() / 2.0;
+        assert!((pieces.iter().map(|p| area(&p.0)).sum::<f64>() - area(&v)).abs() < 1e-3, "the pieces don't cover the floor");
+        assert!(pieces.iter().any(|p| !p.1) && pieces.iter().filter(|p| !p.1).all(|p| track.under_route(&p.0)), "only the piece under the route stays track");
+        assert!(pieces.len() <= 4 * 6, "{} pieces where 6 cuts down to the route point need at most 24", pieces.len());
+    }
 
     #[test]
     fn walls_cut_sight_lines_only_at_their_height() {

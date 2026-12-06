@@ -179,12 +179,16 @@ pub fn textures(args: &[String]) -> Result<()> {
             write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
             total_raw += raw.len();
         }
-        // What the faces under a roof give off after dark (`glow_at_night`).
-        let emm = night_emission(&img.rgba, wii_name == CEILING_TEX);
-        let name = switch_tex_name(wii_name, "Emm");
-        let raw = bntx_writer::build_format(&name, img.width, img.height, &emm, true, [2, 3, 4, 1], format);
-        write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
-        total_raw += raw.len();
+        // What the faces inside the mall give off after dark, one map for each band of
+        // `LAMP_BANDS` (`glow_at_night`).
+        let (small, w, h) = shrink(&img.rgba, img.width, img.height, EMM_SIZE);
+        for (_, suffix, _, share) in LAMP_BANDS {
+            let emm = night_emission(&small, wii_name == CEILING_TEX, share);
+            let name = switch_tex_name(wii_name, suffix);
+            let raw = bntx_writer::build_format(&name, w, h, &emm, true, [2, 3, 4, 1], format);
+            write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
+            total_raw += raw.len();
+        }
         if let Some(&(_, whole)) = METAL_TEXTURES.iter().find(|(n, _)| n == wii_name) {
             let (rgba, w, h) = metal_mix(&img.rgba, img.width, img.height, whole);
             let name = switch_tex_name(wii_name, "Mix");
@@ -284,6 +288,13 @@ pub fn textures(args: &[String]) -> Result<()> {
     let raw_occ = bntx_writer::build_with_channels(&white_occ, 16, 16, &[255u8; 16 * 16 * 4], false, [2, 2, 2, 2]);
     write_maybe_zs(&tex_dir.join(format!("{white_occ}.bntx.zs")), &raw_occ)?;
     total_raw += raw_occ.len();
+    // The share of the sky's light that reaches faces inside the mall (`INDOOR_SKY`).
+    for (suffix, share) in INDOOR_SKY {
+        let name = indoor_occ(&format!("Alb{suffix}")).expect("an indoor occlusion map");
+        let raw = bntx_writer::build_with_channels(&name, 16, 16, &[(255.0 * share).round() as u8; 16 * 16 * 4], false, [2, 2, 2, 2]);
+        write_maybe_zs(&tex_dir.join(format!("{name}.bntx.zs")), &raw)?;
+        total_raw += raw.len();
+    }
     // The Wii lightmap, which the open-air floors it covers take as their occlusion map. It holds
     // the shadows painted across the parking lot, where the albedo is a nearly even strip.
     if let Some((occ, w, h)) = &lightmap {
@@ -1198,7 +1209,8 @@ pub fn model(args: &[String]) -> Result<()> {
             }
         }
     };
-    let mut parts: Vec<Part> = parts.into_iter().flat_map(|p| glow_at_night(p, &material, &light)).collect();
+    let lamps = Lamps::new(&parts, course_mirrored.get(CEILING_TEX).copied().unwrap_or([false; 2]));
+    let mut parts: Vec<Part> = parts.into_iter().flat_map(|p| glow_at_night(p, &material, &light, &lamps)).collect();
     for p in parts.iter_mut().chain(sign_part.iter_mut()).chain(chevron_part.iter_mut()) {
         let samplers = donor.samplers(&p.donor_material);
         fill(p, samplers);
@@ -1521,7 +1533,16 @@ fn build_collision(args: &[String]) -> Result<Walls> {
                 pieces.insert(i, p);
             }
         }
-        ground = ground.into_iter().flat_map(|(r, _)| tr.split_rect(r, GROUND_Y, &mut off_cache)).collect();
+        // The open grass ground round the course is pickup ground more than `CLEAR` (9.6 m) from
+        // the route, like the grass the course model draws. Ground a floor covers just above it
+        // is out of a kart's reach and keeps the track's verdict.
+        let low: Vec<&kcl::Triangle> = kcl_tris.iter().filter(|t| solid_floor(t) && t.v.iter().any(|v| v[1] <= GROUND_Y + GROUND_COVER)).collect();
+        let covered = |p: [f64; 3]| low.iter().any(|t| height_at(t, p[0], p[2]).is_some_and(|y| y > p[1] && y <= p[1] + GROUND_COVER));
+        let mut ground_cache = std::collections::HashMap::new();
+        ground = ground
+            .into_iter()
+            .flat_map(|(r, _)| tr.split_rect(r, GROUND_Y, &mut ground_cache, &|p| tr.is_off(p) || !(tr.near_route(p) || covered(p))))
+            .collect();
     }
     let floors: Vec<([[f64; 3]; 3], bool)> = kcl_tris
         .iter()
@@ -1827,10 +1848,11 @@ fn build_collision(args: &[String]) -> Result<Walls> {
         tris.extend(rail_fences(&escapes));
         fences = escapes.into_iter().map(|e| e.0).collect();
     }
-    // An added floor, drawn skin or a lip up to a rail, is pickup ground off the route and where
-    // it lies over pickup ground, like the floor round it: a roof or high top is no safer. A
-    // drawn face can span the road and the ground beside it, so each is cut along the edge.
-    if let Some(b) = &bare {
+    // An added floor, drawn skin or a lip up to a rail, is pickup ground off the route, over
+    // pickup ground, and off the track with no floor right under it: a roof or high top is no
+    // safer. A drawn face can span the road and the ground beside it, so each is cut along the
+    // edge.
+    if let (Some(tr), Some(b)) = (&track, &bare) {
         let head = &base_floors;
         let all: Vec<CollisionTri> = {
             let under = TriGrid::new(head);
@@ -1845,12 +1867,28 @@ fn build_collision(args: &[String]) -> Result<Walls> {
             // A point on the edge between two floors finds neither, so its neighbours speak for it.
             let on_rescue = |p: [f64; 3]| {
                 let w = place(p);
-                [[0.0, 0.0], [SKIN_NUDGE, 0.0], [-SKIN_NUDGE, 0.0], [0.0, SKIN_NUDGE], [0.0, -SKIN_NUDGE]].iter().any(|d| tag_under([w[0] + d[0], w[1], w[2] + d[1]]) == Some(6))
+                match tag_under(w) {
+                    Some(tag) => tag == 6,
+                    None => [[SKIN_NUDGE, 0.0], [-SKIN_NUDGE, 0.0], [0.0, SKIN_NUDGE], [0.0, -SKIN_NUDGE]].iter().any(|d| tag_under([w[0] + d[0], w[1], w[2] + d[1]]) == Some(6)),
+                }
+            };
+            // A drawn face resting on a track floor, such as a curb or railing top, keeps that
+            // floor's verdict. One with no floor right under it is off wherever `track` says so.
+            let on_track = |p: [f64; 3]| {
+                let w = place(p);
+                under
+                    .near([w[0], w[1] - SKIN_ON, w[2]], [w[0], w[1] + SKIN_ON, w[2]])
+                    .into_iter()
+                    .any(|i| matches!(head[i].tag, 0 | 1 | 3) && height_at(&kcl::Triangle { v: head[i].v, flag: 0 }, w[0], w[2]).is_some_and(|y| (y - w[1]).abs() <= SKIN_ON))
             };
             let mut cache = std::collections::HashMap::new();
             tris.iter()
                 .flat_map(|t| match t.tag == 0 && facing_up(&t.v) > ROAD_FACING && !base_keys.contains(&corners(t)) {
-                    true => b.split_by(t.v.map(|p| rail_pose.wii(p)), &mut cache, &|p| b.off_route(p) || on_rescue(p)).into_iter().map(|(v, off)| CollisionTri { v: wound_up(v.map(place)), tag: if off { 6 } else { 0 } }).collect(),
+                    true => b
+                        .split_by(t.v.map(|p| rail_pose.wii(p)), &mut cache, &|p| b.off_route(p) || on_rescue(p) || (tr.is_off(p) && !on_track(p)))
+                        .into_iter()
+                        .map(|(v, off)| CollisionTri { v: wound_up(v.map(place)), tag: if off { 6 } else { 0 } })
+                        .collect(),
                     false => vec![*t],
                 })
                 .collect()
@@ -3499,7 +3537,7 @@ fn pickup_floors(tris: &[kcl::Triangle], palms: &[[f64; 3]], route: &[[f64; 3]],
 /// The floor faces cut along the edge of the track, whose pieces off it are rescue ground: solid
 /// floors that aren't `rescue` ground already or `landable`.
 fn floors_to_cut(tris: &[kcl::Triangle], rescue: &std::collections::HashSet<usize>, landable: &std::collections::HashSet<usize>) -> Vec<usize> {
-    (0..tris.len()).filter(|i| !rescue.contains(i) && !landable.contains(i) && solid_floor(&tris[*i])).collect()
+    (0..tris.len()).filter(|i| !rescue.contains(i) && !landable.contains(i) && drivable_floor(&tris[*i])).collect()
 }
 
 /// How a floor in a rail's clearance fails to carry on from the rail.
@@ -3584,6 +3622,11 @@ fn escalator_dividers(tris: &[kcl::Triangle], grass: &[[[f64; 3]; 3]], zone: &im
 
 fn solid_floor(t: &kcl::Triangle) -> bool {
     facing_up(&t.v) > 0.7 && matches!(kcl::classify(t.flag), Some(kcl::Surface::Road | kcl::Surface::OffRoad | kcl::Surface::Boost))
+}
+
+/// Every KCL face emitted as a drivable floor (Road, OffRoad or Boost), down to `STEEP_FLOOR`.
+fn drivable_floor(t: &kcl::Triangle) -> bool {
+    facing_up(&t.v) >= STEEP_FLOOR && matches!(kcl::classify(t.flag), Some(kcl::Surface::Road | kcl::Surface::OffRoad | kcl::Surface::Boost))
 }
 
 /// How far an invisible wall's foot may sit from a bed, in plan and in height, to stand on its
@@ -3786,17 +3829,19 @@ pub(crate) fn wii_course_dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// After dark a tile glows at `NIGHT_GLOW` of its albedo, and the ceiling's lamp, its
+    /// After dark a tile glows at `night_glow` of its albedo, and the ceiling's lamp, its
     /// brightest texels, at `LAMP_GLOW`.
     #[test]
     fn night_emission_lights_the_ceiling_lamp() {
         // A 10x10 grey tile with a white 2x2 lamp in one corner.
         let rgba: Vec<u8> = (0..100).flat_map(|i| if i % 10 < 2 && i / 10 < 2 { [255, 255, 255, 255] } else { [100, 100, 100, 255] }).collect();
-        let glow = |c: usize| (100.0 * NIGHT_GLOW[c]).round() as u8;
-        let wall = night_emission(&rgba, false);
-        assert_eq!(&wall[..4], &[(255.0 * NIGHT_GLOW[0]).round() as u8, (255.0 * NIGHT_GLOW[1]).round() as u8, (255.0 * NIGHT_GLOW[2]).round() as u8, 255]);
+        let share = LAMP_BANDS[1].3;
+        let g = night_glow(share);
+        let glow = |c: usize| (100.0 * g[c]).round() as u8;
+        let wall = night_emission(&rgba, false, share);
+        assert_eq!(&wall[..4], &[(255.0 * g[0]).round() as u8, (255.0 * g[1]).round() as u8, (255.0 * g[2]).round() as u8, 255]);
         assert_eq!(&wall[4 * 55..4 * 56], &[glow(0), glow(1), glow(2), 255]);
-        let ceiling = night_emission(&rgba, true);
+        let ceiling = night_emission(&rgba, true, share);
         let lamp = LAMP_GLOW.map(|g| (255.0 * g).round() as u8);
         assert_eq!(&ceiling[..4], &[lamp[0], lamp[1], lamp[2], 255]);
         assert_eq!(&ceiling[4 * 55..4 * 56], &[glow(0), glow(1), glow(2), 255], "the tile around the lamp keeps the wall glow");
@@ -3823,19 +3868,23 @@ mod tests {
             uv1: vec![],
             indices: (0..3 * faces.len() as u32).collect(),
         };
-        for (donor, a0, lit) in [
-            (opaque, switch_tex_name("sh_kabe1", "AlbWarm"), true),
-            (opaque, switch_tex_name("sh_yuka2", "AlbLit"), true),
-            (opaque, switch_tex_name(CEILING_TEX, "Alb"), true),
-            (opaque, switch_tex_name(CEILING_TEX, "AlbHalo"), true),
-            (opaque, switch_tex_name("sh_road", "Alb"), false),
-            (opaque, switch_tex_name(GLASS_TEX, "AlbWarm"), false),
-            ("Mt_Cutout", switch_tex_name("sh_fence", "AlbWarm"), false),
+        // A lamp on the roof's underside, right over the floor.
+        let lamps = lamps_at(&[[0.3, 4.9, 0.3]]);
+        let warm = Some(switch_tex_name("IndoorWarm", "Occ"));
+        for (donor, a0, lit, occ) in [
+            (opaque, switch_tex_name("sh_kabe1", "AlbWarm"), true, warm.clone()),
+            (opaque, switch_tex_name("sh_yuka2", "AlbLit"), true, None),
+            (opaque, switch_tex_name(CEILING_TEX, "Alb"), true, warm.clone()),
+            (opaque, switch_tex_name(CEILING_TEX, "AlbHalo"), true, Some(switch_tex_name("IndoorHalo", "Occ"))),
+            (opaque, switch_tex_name("sh_road", "Alb"), false, None),
+            (opaque, switch_tex_name(GLASS_TEX, "AlbWarm"), false, None),
+            ("Mt_Cutout", switch_tex_name("sh_fence", "AlbWarm"), false, None),
         ] {
-            let out = glow_at_night(part(donor, a0.clone(), &[floor]), opaque, &light);
+            let out = glow_at_night(part(donor, a0.clone(), &[floor]), opaque, &light, &lamps);
             assert_eq!(out.len(), 1, "{a0}");
             let p = &out[0];
             let wii = a0.trim_start_matches("Stage_CoconutMall_").rsplit_once('_').unwrap().0.to_string();
+            assert_eq!(p.textures.get("_occ0"), occ.as_ref(), "{a0}: the share of the sky's light it takes");
             if lit {
                 assert_eq!(p.donor_material, NIGHT_MATERIAL, "{a0}");
                 assert_eq!(p.textures["_e0"], switch_tex_name(&wii, "Emm"), "{a0}");
@@ -3847,13 +3896,24 @@ mod tests {
         }
 
         let a0 = switch_tex_name("sh_kabe3", "AlbWarm");
-        let out = glow_at_night(part(opaque, a0.clone(), &[facade]), opaque, &light);
+        let out = glow_at_night(part(opaque, a0.clone(), &[facade]), opaque, &light, &lamps);
         assert_eq!((out.len(), out[0].donor_material.as_str()), (1, opaque), "a facade under its eaves stays dark");
-        let out = glow_at_night(part(opaque, a0.clone(), &[floor, facade]), opaque, &light);
+        let out = glow_at_night(part(opaque, a0.clone(), &[floor, facade]), opaque, &light, &lamps);
         let names: Vec<(&str, &str, usize)> = out.iter().map(|p| (p.material.as_str(), p.donor_material.as_str(), p.indices.len() / 3)).collect();
         assert_eq!(names, [("m", NIGHT_MATERIAL, 1), ("m_open", opaque, 1)]);
         assert_eq!(out[1].positions, facade.to_vec());
         assert_eq!(out[1].textures["_a0"], a0, "the facade keeps its albedo by day");
+        assert!(!out[1].textures.contains_key("_occ0"), "the facade takes the open sky");
+
+        // Floors 8 m and 13.6 m across the room from the lamp glow less, each band in a part of
+        // its own.
+        let mid = floor.map(|p| [p[0] + 8.0, p[1], p[2]]);
+        let far = floor.map(|p| [p[0] - 9.5, p[1], p[2] - 9.5]);
+        let out = glow_at_night(part(opaque, a0.clone(), &[far, floor, mid, facade]), opaque, &light, &lamps);
+        let emm = |s: &str| Some(switch_tex_name("sh_kabe3", s));
+        let names: Vec<(&str, &str, Option<String>)> = out.iter().map(|p| (p.material.as_str(), p.donor_material.as_str(), p.textures.get("_e0").cloned())).collect();
+        assert_eq!(names, [("m", NIGHT_MATERIAL, emm("Emm")), ("m_mid", NIGHT_MATERIAL, emm("EmmMid")), ("m_far", NIGHT_MATERIAL, emm("EmmFar")), ("m_open", opaque, None)]);
+        assert_eq!([&out[0], &out[1], &out[2]].map(|p| p.positions.clone()), [floor.to_vec(), mid.to_vec(), far.to_vec()]);
     }
 
     /// The night glow stays within the shipped range: the wall glow under `NIGHT_GLOW_CAP` of the
@@ -3861,20 +3921,84 @@ mod tests {
     #[test]
     fn night_emission_stays_under_its_caps() {
         let luma = |c: [f32; 3]| 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-        assert!(luma(NIGHT_GLOW) <= NIGHT_GLOW_CAP, "{}", luma(NIGHT_GLOW));
         assert!(LAMP_GLOW.iter().all(|&g| g <= LAMP_GLOW_CAP), "{LAMP_GLOW:?}");
-        // A white tile with a lamp: the brightest any texel can glow.
-        let white = vec![255u8; 4 * 100];
-        let wall = night_emission(&white, false);
-        let ceiling = night_emission(&white, true);
-        let texel_luma = |p: &[u8]| luma([p[0] as f32, p[1] as f32, p[2] as f32]) / 255.0;
-        assert!(wall.chunks_exact(4).all(|p| texel_luma(p) <= NIGHT_GLOW_CAP), "{:?}", &wall[..4]);
-        assert!(ceiling.iter().enumerate().all(|(i, &v)| i % 4 == 3 || v as f32 <= (LAMP_GLOW_CAP * 255.0).round()), "{:?}", &ceiling[..4]);
+        for (_, _, _, share) in LAMP_BANDS {
+            assert!(luma(night_glow(share)) <= NIGHT_GLOW_CAP + 1e-6, "{}", luma(night_glow(share)));
+            // A white tile with a lamp: the brightest any texel can glow.
+            let white = vec![255u8; 4 * 100];
+            let wall = night_emission(&white, false, share);
+            let ceiling = night_emission(&white, true, share);
+            let texel_luma = |p: &[u8]| luma([p[0] as f32, p[1] as f32, p[2] as f32]) / 255.0;
+            assert!(wall.chunks_exact(4).all(|p| texel_luma(p) <= NIGHT_GLOW_CAP + 0.5 / 255.0), "{:?}", &wall[..4]);
+            assert!(ceiling.iter().enumerate().all(|(i, &v)| i % 4 == 3 || v as f32 <= (LAMP_GLOW_CAP * 255.0).round()), "{:?}", &ceiling[..4]);
+        }
+    }
+
+    /// The light the lamps spread falls off with distance from the nearest one, band by band, and
+    /// keeps the lamps' warm white in every band: no redder or more orange than a warm white
+    /// fluorescent tube, nor bluer than a neutral one.
+    #[test]
+    fn night_glow_falls_off_from_the_lamps_in_warm_white() {
+        for w in LAMP_BANDS.windows(2) {
+            assert!(w[0].2 < w[1].2 && w[0].3 > w[1].3, "{:?} then {:?}", w[0], w[1]);
+        }
+        for (_, _, _, share) in LAMP_BANDS {
+            let g = night_glow(share);
+            let (gr, br) = (g[1] / g[0], g[2] / g[0]);
+            assert!((0.85..=0.97).contains(&gr) && (0.70..=0.90).contains(&br), "{g:?}: G/R {gr:.2}, B/R {br:.2}");
+        }
+        // A lamp 10 m up: the floor under it is 2.5 m off as `reach` counts it, in the near band, a
+        // floor 8 m to the side is in the middle band, and one 20 m off in the far band. A face
+        // over the lamp, on the floor above, is lit by none.
+        let lamps = lamps_at(&[[0.0, 10.0, 0.0]]);
+        assert!((lamps.reach([0.0, 0.0, 0.0]) - 2.5).abs() < 1e-9);
+        assert_eq!([[0.0, 0.0, 0.0], [8.0, 0.0, 0.0], [0.0, 0.0, 20.0], [0.0, 12.0, 0.0]].map(|p| lamps.band(p)), [0, 1, 2, 2]);
+        assert_eq!(lamps_at(&[]).band([0.0; 3]), 2);
+    }
+
+    /// The lamp sits in the middle of each ceiling tile, mirrored or not, and only on faces that
+    /// face down.
+    #[test]
+    fn lamps_sit_in_the_middle_of_each_ceiling_tile() {
+        let tile = CEILING_TILE * SCALE[0];
+        let y = 10.0;
+        // Two tiles each way, facing down.
+        let corners = [[0.0, 0.0], [2.0 * tile, 0.0], [2.0 * tile, 2.0 * tile], [0.0, 2.0 * tile]];
+        let ceiling = |mirror: [bool; 2], up: bool| Part {
+            name: "c".into(),
+            material: "c".into(),
+            donor_material: "Mt_Opaque".into(),
+            textures: BTreeMap::from([("_a0".to_string(), switch_tex_name(CEILING_TEX, "AlbWarm"))]),
+            positions: corners.iter().map(|&[x, z]| [x, y, z]).collect(),
+            normals: vec![[0.0, -1.0, 0.0]; 4],
+            uvs: corners.iter().map(|&[x, z]| [0, 1].map(|k| [x, z][k] / tile * if mirror[k] { 0.5 } else { 1.0 })).collect(),
+            uv1: vec![],
+            indices: if up { vec![0, 2, 1, 0, 3, 2] } else { vec![0, 1, 2, 0, 2, 3] },
+        };
+        let mut want: Vec<[i64; 3]> = [[0.5, 0.5], [1.5, 0.5], [0.5, 1.5], [1.5, 1.5]].iter().map(|&[x, z]| [x * tile, y, z * tile].map(|c| (c * 100.0).round() as i64)).collect();
+        want.sort();
+        for mirror in [[false, false], [true, false], [true, true]] {
+            let lamps = Lamps::new(&[ceiling(mirror, false)], mirror);
+            let mut got: Vec<[i64; 3]> = lamps.cells.values().flatten().map(|p| p.map(|c| (c * 100.0).round() as i64)).collect();
+            got.sort();
+            assert_eq!(got, want, "mirror {mirror:?}");
+            assert!(Lamps::new(&[ceiling(mirror, true)], mirror).cells.is_empty(), "a face looking up has no lamp");
+        }
+    }
+
+    /// `Lamps` with lamps at `at`.
+    fn lamps_at(at: &[[f64; 3]]) -> Lamps {
+        let mut cells: std::collections::HashMap<(i64, i64), Vec<[f64; 3]>> = Default::default();
+        for &p in at {
+            cells.entry(Lamps::cell(p)).or_default().push(p);
+        }
+        Lamps { cells }
     }
 
     /// The built course lights up after dark: every opaque face under a roof and every ceiling
     /// face copies the night material, whose emission the game switches on at dusk, while the
-    /// open air stays dark. The night material differs from the walls' only in its emission.
+    /// open air stays dark. The night material differs from the walls' only in its emission. Each
+    /// glowing face takes the emission of its band by distance from the nearest ceiling lamp.
     #[test]
     fn indoor_faces_glow_at_night() {
         let (Some(dir), Some(romfs)) = (wii_course_dir(), crate::stage_ui::tests::romfs()) else { return };
@@ -3933,12 +4057,46 @@ mod tests {
             shapes.parts.iter().filter(|p| p.material == m).flat_map(|p| p.indices.chunks_exact(3).map(|t| [0, 1, 2].map(|i| p.positions[t[i] as usize].map(f64::from)))).collect()
         };
         let glass = switch_tex_name(GLASS_TEX, "");
+        // The lamps as the built ceiling places them.
+        let ceiling_alb = switch_tex_name(CEILING_TEX, "Alb");
+        let ceilings: Vec<Part> = shapes
+            .parts
+            .iter()
+            .filter(|s| built.textures(&s.material).iter().any(|t| t.starts_with(&ceiling_alb)))
+            .map(|s| Part {
+                name: s.material.clone(),
+                material: s.material.clone(),
+                donor_material: String::new(),
+                textures: BTreeMap::from([("_a0".to_string(), ceiling_alb.clone())]),
+                positions: s.positions.iter().map(|p| p.map(f64::from)).collect(),
+                normals: vec![],
+                uvs: s.uvs.iter().map(|t| t.map(f64::from)).collect(),
+                uv1: vec![],
+                indices: s.indices.clone(),
+            })
+            .collect();
+        let lamps = Lamps::new(&ceilings, brres::mirror_axes(&course.models).get(CEILING_TEX).copied().unwrap_or([false; 2]));
+        let count = lamps.cells.values().map(Vec::len).sum::<usize>();
+        let mut banded = [0usize; LAMP_BANDS.len()];
         let (mut lit, mut dark) = (0, 0);
         for m in built.materials.keys() {
             let tex = built.textures(m);
             let glows = built.option(m, "drive_enable_emission_switch").as_deref() == Some("1");
-            let emm = tex.iter().find(|t| t.ends_with("_Emm") && !t.contains("Black"));
+            let emm = tex.iter().find(|t| t.contains("_Emm") && !t.contains("Black"));
             assert_eq!(glows, emm.is_some(), "{m}: {tex:?}");
+            if let Some(emm) = emm {
+                // Every glowing face is in the band its distance from the nearest lamp puts it in,
+                // but within 5 cm of a band's edge, where the model's 32-bit positions and UVs can
+                // tip it over.
+                let b = LAMP_BANDS.iter().position(|b| emm.ends_with(&format!("_{}", b.1))).unwrap_or_else(|| panic!("{m}: {emm}"));
+                for v in faces(m) {
+                    let c = [0, 1, 2].map(|i| (v[0][i] + v[1][i] + v[2][i]) / 3.0);
+                    let d = lamps.reach(c);
+                    let edge = LAMP_BANDS.iter().any(|band| (d - band.2).abs() < 0.05);
+                    assert!(lamps.band(c) == b || edge, "{m} at {c:.1?}, {d:.2} m from a lamp, glows as band {b}");
+                    banded[b] += 1;
+                }
+            }
             let roofed = tex.iter().any(|t| ["_AlbWarm", "_AlbHalo", "_AlbLit"].iter().any(|s| t.ends_with(s)));
             let cutout = tex.iter().any(|t| t.ends_with("_Msk"));
             let is_glass = tex.iter().any(|t| t.starts_with(&glass));
@@ -3960,6 +4118,8 @@ mod tests {
             }
         }
         assert!(lit >= 50 && dark >= 20, "{lit} materials glow at night, {dark} stay dark");
+        println!("{count} ceiling lamps; glowing faces by band: {banded:?}");
+        assert!(count >= 20 && banded.iter().all(|&n| n >= 100), "{count} lamps, faces by band {banded:?}");
         assert_eq!(walls.render_info(wall, NIGHT_PASS.0).as_deref(), Some(NIGHT_PASS.1), "the walls draw in the pass the night copies take");
         assert_eq!(night.render_info(NIGHT_MATERIAL, NIGHT_PASS.0).as_deref(), Some("2"), "the buoy draws after the glass");
 
@@ -3967,7 +4127,7 @@ mod tests {
         // (82 m wide, 33 m tall), and the lamp posts down the start straight stay dark at sunset.
         let mut facade = 0;
         for m in built.materials.keys() {
-            let glows = built.textures(m).iter().any(|t| t.ends_with("_Emm") && !t.contains("Black"));
+            let glows = built.textures(m).iter().any(|t| t.contains("_Emm") && !t.contains("Black"));
             for v in faces(m) {
                 let c = [0, 1, 2].map(|i| (v[0][i] + v[1][i] + v[2][i]) / 3.0);
                 let n = face_normal(v[0], v[1], v[2]);
@@ -5514,7 +5674,7 @@ mod tests {
             w
         };
         let without = walls(&[]);
-        assert_eq!((without.opened, without.kept.len()), (606, 193), "invisible walls opened and kept with no rails");
+        assert_eq!((without.opened, without.kept.len()), (622, 177), "invisible walls opened and kept with no rails");
         let with = walls(&["--escalator-rails", "--wii-rails"]);
         assert_eq!(with.opened + with.kept.len(), without.opened + without.kept.len());
         assert!(with.kept.len() < without.kept.len());
@@ -6198,6 +6358,18 @@ mod tests {
         Some((tris, k, ground, landable))
     }
 
+    /// The most faces the course's written collision may have. Havok loads it into a fixed heap:
+    /// one of 607,343 faces (56 MB) ran that out and hung the game on the loading screen, while
+    /// 229,460 faces (18 MB) load.
+    const COLLISION_FACES: usize = 229_460;
+
+    #[test]
+    fn the_course_collision_fits_the_physics_heap() {
+        let Some(built) = coconut_mall_built() else { return };
+        println!("the course collision has {} faces", built.len());
+        assert!(built.len() <= COLLISION_FACES, "{} faces, more than the {COLLISION_FACES} known to load", built.len());
+    }
+
     #[test]
     fn coconut_mall_well_railing_is_never_rescue() {
         let Some((tris, k, ground, landable)) = coconut_mall_pickup() else { return };
@@ -6414,6 +6586,67 @@ mod tests {
             }
         }
         assert!(checked > 500, "only {checked} rail points run along the route");
+    }
+
+    /// Lakitu picks up wherever a kart can drive off the course in the built collision: on the
+    /// parking floor round the course, and on any drivable face far off the route away from the
+    /// rails.
+    #[test]
+    fn coconut_mall_no_off_route_drivable_pockets() {
+        let Some(built) = coconut_mall_built() else { return };
+        let Some(dir) = wii_course_dir() else { return };
+        let kcl_tris = kcl::parse(&fs::read(dir.join("course.kcl")).unwrap()).unwrap();
+        let k = kmp::parse(&fs::read(dir.join("course.kmp")).unwrap()).unwrap();
+        let model = brres::load(&fs::read(dir.join(crate::chevron::COURSE_MODEL)).unwrap()).unwrap();
+        let barriers = crate::chevron::beside(&dir.join("course.kcl")).unwrap();
+        let barrier_cut = with_barriers(&kcl_tris, &barriers);
+        let beams = spiral_beams(&model, &k);
+        let beam_cut: std::collections::HashSet<usize> = (0..kcl_tris.len()).filter(|&i| beams.iter().any(|b| b.holds(&kcl_tris[i].v))).collect();
+        let cut: std::collections::HashSet<usize> = barrier_cut.union(&beam_cut).copied().collect();
+        let zone = divider_zone(&k);
+        let (_, lawn): (Vec<[[f64; 3]; 3]>, Vec<[[f64; 3]; 3]>) = course_grass(&model).into_iter().partition(|v| zone(tri_centre(v)));
+        let bare = kept_walls_track(&k, &kcl_tris, &cut).with_grass(lawn);
+        let floors = BuiltFloors::new(built);
+
+        // Named off-route pockets found in the whole-course audit must be Rescue (tag 6).
+        let oob_points: [(&str, [f64; 3]); 3] = [
+            ("out-of-bounds parking floor west of the mall", [-22500.0, 1010.0, -34500.0]),
+            ("out-of-bounds parking floor west of the start straight", [-23500.0, 1010.0, 500.0]),
+            ("out-of-bounds parking floor north of the back straight", [-5569.0, 1010.0, -52493.0]),
+        ];
+        for (spot, p) in oob_points {
+            assert_eq!(floors.tag_at(p), Some(RESCUE), "{spot} at {p:.0?}");
+        }
+
+        // Every other drivable face (Road, OffRoad, Boost) facing up 54 m off the route on its
+        // level (`OFF_ROUTE` and one ground piece) is out of bounds, but by a rail, where Lakitu
+        // never waits, or on ground a floor hides.
+        let lowest = kcl_tris.iter().flat_map(|t| t.v).map(|v| v[1]).fold(GROUND_Y, f64::min);
+        let by_rail = rails::Clearance::new(&rails::course_rails(&dir.join(crate::chevron::COURSE_MODEL), &k, true, true).unwrap(), lowest);
+        let low: Vec<&kcl::Triangle> = kcl_tris.iter().filter(|t| solid_floor(t) && t.v.iter().any(|v| v[1] <= GROUND_Y + GROUND_COVER)).collect();
+        let covered = |c: [f64; 3]| low.iter().any(|t| height_at(t, c[0], c[2]).is_some_and(|y| y > c[1] && y <= c[1] + GROUND_COVER));
+        let hidden = |v: &[[f64; 3]; 3]| {
+            let mid = |a: usize, b: usize| [0, 1, 2].map(|k| (v[a][k] + v[b][k]) / 2.0);
+            v.iter().all(|c| (c[1] - GROUND_Y).abs() < 5.0) && [tri_centre(v), v[0], v[1], v[2], mid(0, 1), mid(1, 2), mid(2, 0)].into_iter().any(covered)
+        };
+        // A ground piece stays track when either half of its rectangle touches a clearance.
+        let near_rail = |v: &[[f64; 3]; 3]| {
+            if !v.iter().all(|c| (c[1] - GROUND_Y).abs() < 5.0) {
+                return by_rail.touches(v);
+            }
+            let (x0, x1) = (v.iter().map(|c| c[0]).fold(f64::MAX, f64::min), v.iter().map(|c| c[0]).fold(f64::MIN, f64::max));
+            let (z0, z1) = (v.iter().map(|c| c[2]).fold(f64::MAX, f64::min), v.iter().map(|c| c[2]).fold(f64::MIN, f64::max));
+            let y = v[0][1];
+            [[[x0, y, z0], [x1, y, z0], [x1, y, z1]], [[x0, y, z0], [x1, y, z1], [x0, y, z1]]].iter().any(|t| by_rail.touches(t))
+        };
+        let far = offtrack::OFF_ROUTE + 1200.0;
+        let far_drivable: Vec<([f64; 3], u16)> = built
+            .iter()
+            .filter(|(v, tag)| facing_up(v) > 0.5 && matches!(*tag, 0 | 1 | 3) && !near_rail(v) && !hidden(v))
+            .map(|(v, tag)| (tri_centre(v), *tag))
+            .filter(|&(c, _)| bare.route_gap(c, far) == f64::MAX)
+            .collect();
+        assert!(far_drivable.is_empty(), "{} drivable faces 54 m off the route, first {:.0?}", far_drivable.len(), &far_drivable[..far_drivable.len().min(6)]);
     }
 
     #[test]
@@ -6958,6 +7191,9 @@ mod tests {
 /// Height of the grass ground in Wii units: 40 below the parking lot floor (1010), so the lot
 /// sits on it with no gap at its edges and no z-fighting.
 pub(crate) const GROUND_Y: f64 = 970.0;
+/// How far over the grass ground a floor hides it from karts, in Wii units: 1.2 m leaves no
+/// room for a kart under it.
+const GROUND_COVER: f64 = 100.0;
 /// Half the side of the grass square around the course (3.6 km), in Wii units; a whole number
 /// of coarse cells so the coarse grid lines up with the fine region.
 const GROUND_HALF: f64 = 304_000.0;
@@ -7981,16 +8217,32 @@ const NIGHT_MATERIAL: &str = "Mt_BuoyTriangle_Cutout";
 /// The buoy draws in render pass 2 (`drive_pass`), after the translucent glass, so a shop lit
 /// up at night drew over its windows. The copies draw in pass 0, with the walls.
 const NIGHT_PASS: (&str, &str) = ("drive_pass", "0");
-/// Emission (R, G, B) as a share of the albedo for faces inside the mall after dark: the warm
-/// light the mall's lamps spread over its floors, walls and shop fronts. Its luma is 0.12 of the
-/// albedo's, under `NIGHT_GLOW_CAP`.
-const NIGHT_GLOW: [f32; 3] = [0.14, 0.12, 0.08];
-/// The most a face's night emission may give, as a share of its albedo's luma: the share of the
-/// buoy's own emission map. Shipped materials that light up at night give a median of 0.08 and
-/// 0.20 at the 75th percentile, mostly over small lamps and windows, while this covers whole
-/// walls and floors.
+/// The light the ceiling lamps spread over the floors, walls and shop fronts inside the mall after
+/// dark, in bands by how far a face is from its nearest lamp (`Lamps::reach`): the band's suffix
+/// on part and material names, its emission map's suffix, the reach in metres it covers, and its
+/// emission as a share of the albedo's luma, under `NIGHT_GLOW_CAP`. The light takes the lamps'
+/// own warm white (`LAMP_GLOW`), so it reads as coming from them. A lamp hangs every
+/// `CEILING_TILE` (19.2 m), 15 to 20 m over the floor, which is 4 or 5 m from it as `reach`
+/// counts. Half the glowing area is over 22 m across from any lamp, and takes the far band.
+const LAMP_BANDS: [(&str, &str, f64, f32); 3] = [("", "Emm", 7.0, 0.30), ("_mid", "EmmMid", 12.0, 0.22), ("_far", "EmmFar", f64::INFINITY, 0.16)];
+/// The most a face's night emission may give, as a share of its albedo's luma. At dusk the
+/// game's sky lights indoor faces red, and at 0.15, the share of the buoy's own emission map,
+/// the lamps' light was lost under it. Shipped materials that light up at night give a median of
+/// 0.08 and 0.20 at the 75th percentile, over small lamps and windows. The faces right under a
+/// lamp give up to twice that and still under half the lamp's own glow (`LAMP_GLOW_CAP`), and
+/// the indoor faces take less of the sky's light besides (`INDOOR_SKY`).
 #[cfg(test)]
-const NIGHT_GLOW_CAP: f32 = 0.15;
+const NIGHT_GLOW_CAP: f32 = 0.30;
+/// The share of the sky's light that reaches faces inside the mall, as their occlusion map
+/// (`_occ0`), by the albedo they take under the roof (`WARM_INDOOR`, `WARM_HALO`): 40% under the
+/// roof and 60% near a skylight shaft. Right under a skylight they take all of it, as the open air
+/// does. The sky lit them as fully as the parking lot, and at dusk that is a red light, which
+/// turned the mall's pale walls salmon. The occlusion map dims only the sky's light, not the
+/// lamps' emission, so the lamps' warm white wins after dark.
+const INDOOR_SKY: [(&str, f32); 2] = [("Warm", 0.4), ("Halo", 0.6)];
+/// The emission maps' longest side: they light the room, not its texture detail, and the Wii
+/// textures are this size or smaller.
+const EMM_SIZE: usize = 256;
 /// Emission of the lamp in the middle of each ceiling tile (`sh_ceiling`), whose brightest
 /// `LAMP_SHARE` of texels shine at full strength and fade into the tile below three times that.
 const LAMP_GLOW: [f32; 3] = [0.62, 0.57, 0.48];
@@ -8006,9 +8258,42 @@ const INSIDE_REACH: f64 = 2.0;
 /// The name and material suffix for the faces of a part under a roof that face the open air.
 const OPEN_SUFFIX: &str = "_open";
 
-/// The night emission of an albedo: `NIGHT_GLOW` of each texel, and on the ceiling (`lamp`)
+/// The emission (R, G, B) as a share of the albedo for a band of `LAMP_BANDS` whose luma share is
+/// `share`: the lamps' warm white.
+fn night_glow(share: f32) -> [f32; 3] {
+    let luma = 0.299 * LAMP_GLOW[0] + 0.587 * LAMP_GLOW[1] + 0.114 * LAMP_GLOW[2];
+    LAMP_GLOW.map(|g| g * share / luma)
+}
+
+/// The occlusion map for an indoor face whose albedo has `suffix` (`AlbWarm`, ...): `INDOOR_SKY`,
+/// or None for full sky.
+fn indoor_occ(suffix: &str) -> Option<String> {
+    INDOOR_SKY.iter().find(|(s, _)| suffix == format!("Alb{s}")).map(|(s, _)| switch_tex_name(&format!("Indoor{s}"), "Occ"))
+}
+
+/// The image halved until neither side is over `max`, each texel the mean of those it covers.
+fn shrink(rgba: &[u8], w: usize, h: usize, max: usize) -> (Vec<u8>, usize, usize) {
+    let (mut img, mut w, mut h) = (rgba.to_vec(), w, h);
+    while (w > max || h > max) && w % 2 == 0 && h % 2 == 0 {
+        let (ow, oh) = (w / 2, h / 2);
+        let mut out = vec![0u8; ow * oh * 4];
+        for y in 0..oh {
+            for x in 0..ow {
+                for c in 0..4 {
+                    let sum: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|(dx, dy)| img[((2 * y + dy) * w + 2 * x + dx) * 4 + c] as u32).sum();
+                    out[(y * ow + x) * 4 + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        (img, w, h) = (out, ow, oh);
+    }
+    (img, w, h)
+}
+
+/// The night emission of an albedo: `night_glow(share)` of each texel, and on the ceiling (`lamp`)
 /// `LAMP_GLOW` over the lamp, its brightest texels.
-fn night_emission(rgba: &[u8], lamp: bool) -> Vec<u8> {
+fn night_emission(rgba: &[u8], lamp: bool, share: f32) -> Vec<u8> {
+    let glow = night_glow(share);
     let luma: Vec<f64> = rgba.chunks_exact(4).map(|p| 0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64).collect();
     let (lo, hi) = if lamp && !luma.is_empty() {
         let mut sorted = luma.clone();
@@ -8022,7 +8307,7 @@ fn night_emission(rgba: &[u8], lamp: bool) -> Vec<u8> {
         .zip(&luma)
         .flat_map(|(p, &l)| {
             let on = if l >= hi { 1.0 } else if hi > lo { ((l - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
-            let c = [0, 1, 2].map(|k| (p[k] as f32 * NIGHT_GLOW[k]).max(on as f32 * LAMP_GLOW[k] * 255.0).round().min(255.0) as u8);
+            let c = [0, 1, 2].map(|k| (p[k] as f32 * glow[k]).max(on as f32 * LAMP_GLOW[k] * 255.0).round().min(255.0) as u8);
             [c[0], c[1], c[2], 255]
         })
         .collect()
@@ -8035,36 +8320,150 @@ fn is_inside(light: &Lighting, v: [[f64; 3]; 3]) -> bool {
     light.is_roofed([0, 1, 2].map(|k| (v[0][k] + v[1][k] + v[2][k]) / 3.0 + INSIDE_REACH * n[k]))
 }
 
+/// The mall's ceiling lamps: one in the middle of each `sh_ceiling` tile, where that lands on the
+/// ceiling faces, filed by `Lighting::CELL` cell.
+struct Lamps {
+    cells: std::collections::HashMap<(i64, i64), Vec<[f64; 3]>>,
+}
+
+impl Lamps {
+    /// How much a lamp's height over a face counts toward `reach`: a lamp shines down, so the floor
+    /// right under it is lit before a wall as far off to its side.
+    const DROP: f64 = 0.25;
+
+    /// The lamps of the downward ceiling faces among `parts`, whose UVs `model` halves on the
+    /// `mirror` axes of the ceiling texture. The lamp sits in the middle of the Wii texture.
+    fn new(parts: &[Part], mirror: [bool; 2]) -> Self {
+        let ceiling = switch_tex_name(CEILING_TEX, "Alb");
+        let period = mirror.map(|m| if m { 0.5 } else { 1.0 });
+        let mut seen = std::collections::HashSet::new();
+        let mut cells: std::collections::HashMap<(i64, i64), Vec<[f64; 3]>> = Default::default();
+        for p in parts.iter().filter(|p| p.textures.get("_a0").is_some_and(|a| a.starts_with(&ceiling))) {
+            for t in p.indices.chunks_exact(3) {
+                let v = [0, 1, 2].map(|i| p.positions[t[i] as usize]);
+                let uv = [0, 1, 2].map(|i| p.uvs[t[i] as usize]);
+                if face_normal(v[0], v[1], v[2])[1] > -0.5 {
+                    continue;
+                }
+                let det = (uv[1][0] - uv[0][0]) * (uv[2][1] - uv[0][1]) - (uv[2][0] - uv[0][0]) * (uv[1][1] - uv[0][1]);
+                if det.abs() < 1e-12 {
+                    continue;
+                }
+                // Lamp UVs in the triangle's UV box: the middle of each repeat.
+                let steps = |k: usize| {
+                    let lo = uv.iter().map(|q| q[k]).fold(f64::MAX, f64::min);
+                    let hi = uv.iter().map(|q| q[k]).fold(f64::MIN, f64::max);
+                    let first = ((lo - period[k] / 2.0) / period[k]).ceil() as i64;
+                    let last = ((hi - period[k] / 2.0) / period[k]).floor() as i64;
+                    (first..=last).map(move |i| period[k] / 2.0 + i as f64 * period[k])
+                };
+                for s in steps(0) {
+                    for tt in steps(1) {
+                        let (ps, pt) = (s - uv[0][0], tt - uv[0][1]);
+                        let b1 = (ps * (uv[2][1] - uv[0][1]) - pt * (uv[2][0] - uv[0][0])) / det;
+                        let b2 = (pt * (uv[1][0] - uv[0][0]) - ps * (uv[1][1] - uv[0][1])) / det;
+                        if b1 < -1e-9 || b2 < -1e-9 || b1 + b2 > 1.0 + 1e-9 {
+                            continue;
+                        }
+                        let at = [0, 1, 2].map(|k| v[0][k] + b1 * (v[1][k] - v[0][k]) + b2 * (v[2][k] - v[0][k]));
+                        // A lamp on the edge two faces share is one lamp.
+                        if seen.insert(at.map(|c| (c * 10.0).round() as i64)) {
+                            cells.entry(Self::cell(at)).or_default().push(at);
+                        }
+                    }
+                }
+            }
+        }
+        Lamps { cells }
+    }
+
+    fn cell(p: [f64; 3]) -> (i64, i64) {
+        ((p[0] / Lighting::CELL).floor() as i64, (p[2] / Lighting::CELL).floor() as i64)
+    }
+
+    /// How far `p` is from its nearest lamp, in metres: across the floor, with the lamp's height
+    /// over `p` counted at `DROP`. Lamps more than 1 m below `p` light the room under it, not `p`.
+    /// It looks only as far as the reach of the last but one of `LAMP_BANDS`, and past that may
+    /// be infinite.
+    fn reach(&self, p: [f64; 3]) -> f64 {
+        let far = LAMP_BANDS[LAMP_BANDS.len() - 2].2;
+        let r = (far / Lighting::CELL).ceil() as i64;
+        let (cx, cz) = Self::cell(p);
+        let mut best = f64::INFINITY;
+        for x in cx - r..=cx + r {
+            for z in cz - r..=cz + r {
+                for l in self.cells.get(&(x, z)).into_iter().flatten() {
+                    let drop = l[1] - p[1];
+                    if drop >= -1.0 {
+                        best = best.min((l[0] - p[0]).hypot(l[2] - p[2]).hypot(Self::DROP * drop.max(0.0)));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// The index in `LAMP_BANDS` of the band a face at `p` falls in.
+    fn band(&self, p: [f64; 3]) -> usize {
+        let d = self.reach(p);
+        LAMP_BANDS.iter().position(|b| d <= b.2).unwrap_or(LAMP_BANDS.len() - 1)
+    }
+}
+
 /// Splits a part that copies `opaque` by which of its faces light up after dark. Those move onto
-/// `NIGHT_MATERIAL` with their texture's night emission (`night_emission`), and the rest stay as
-/// they are, in a part of their own (`OPEN_SUFFIX`). A face lights up when its warm albedo marks
-/// it under a roof, or it is the mall ceiling, whose lamps light the open air too, and when it is
-/// inside the mall (`is_inside`). Glass keeps its own look and never lights up.
-fn glow_at_night(p: Part, opaque: &str, light: &Lighting) -> Vec<Part> {
+/// `NIGHT_MATERIAL` with their texture's night emission (`night_emission`) for their band of
+/// `LAMP_BANDS`, by how near they are to a ceiling lamp (`lamps`), each band in a part of its
+/// own, and take less of the sky's light (`INDOOR_SKY`). The rest stay as they are, in a part of
+/// their own (`OPEN_SUFFIX`). A face lights up when its warm albedo marks it under a roof, or it
+/// is the mall ceiling, whose lamps light the open air too, and when it is inside the mall
+/// (`is_inside`). Glass keeps its own look and never lights up.
+fn glow_at_night(p: Part, opaque: &str, light: &Lighting, lamps: &Lamps) -> Vec<Part> {
     let Some(a) = p.textures.get("_a0") else { return vec![p] };
     let lamp = switch_tex_name(CEILING_TEX, "Alb");
     let glass = switch_tex_name(GLASS_TEX, "Alb");
     let base = ["_AlbWarm", "_AlbHalo", "_AlbLit"].iter().find_map(|s| a.strip_suffix(s)).or_else(|| if *a == lamp { a.strip_suffix("_Alb") } else { None });
     let Some(base) = base.filter(|b| p.donor_material == opaque && glass.strip_suffix("_Alb") != Some(*b)) else { return vec![p] };
-    let emm = format!("{base}_Emm");
-    let glow = |mut q: Part| {
-        q.textures.insert("_e0".to_string(), emm.clone());
-        q.donor_material = NIGHT_MATERIAL.to_string();
-        q
-    };
-    let inside: Vec<bool> = p.indices.chunks_exact(3).map(|t| is_inside(light, [0, 1, 2].map(|i| p.positions[t[i] as usize]))).collect();
-    if inside.iter().all(|&i| i) {
-        return vec![glow(p)];
-    }
-    if !inside.contains(&true) {
+    // The ceiling under a roof takes `AlbWarm`, and in the open air `Alb`, but faces a room
+    // either way.
+    let occ = indoor_occ(a.strip_prefix(&format!("{base}_")).filter(|s| *s != "Alb").unwrap_or("AlbWarm"));
+    let base = base.to_string();
+    // Each face's band, or None where it faces the open air.
+    let key: Vec<Option<usize>> = p
+        .indices
+        .chunks_exact(3)
+        .map(|t| {
+            let v = [0, 1, 2].map(|i| p.positions[t[i] as usize]);
+            is_inside(light, v).then(|| lamps.band([0, 1, 2].map(|k| (v[0][k] + v[1][k] + v[2][k]) / 3.0)))
+        })
+        .collect();
+    let groups: Vec<Option<usize>> = (0..LAMP_BANDS.len()).map(Some).chain([None]).filter(|g| key.contains(g)).collect();
+    if groups == [None] {
         return vec![p];
     }
-    let pick = |want: bool, suffix: &str| {
-        let tris: Vec<u32> = p.indices.chunks_exact(3).zip(&inside).filter(|&(_, &i)| i == want).flat_map(|(t, _)| t.iter().copied()).collect();
+    let emm = |b: usize| format!("{base}_{}", LAMP_BANDS[b].1);
+    // Names the faces of `want` and lights them up if they are inside.
+    let finish = |mut q: Part, want: Option<usize>| {
+        let suffix = want.map_or(OPEN_SUFFIX, |b| LAMP_BANDS[b].0);
+        q.name.push_str(suffix);
+        q.material.push_str(suffix);
+        if let Some(b) = want {
+            q.textures.insert("_e0".to_string(), emm(b));
+            if let Some(o) = &occ {
+                q.textures.insert("_occ0".to_string(), o.clone());
+            }
+            q.donor_material = NIGHT_MATERIAL.to_string();
+        }
+        q
+    };
+    if let [g] = groups[..] {
+        return vec![finish(p, g)];
+    }
+    let pick = |want: Option<usize>| {
+        let tris: Vec<u32> = p.indices.chunks_exact(3).zip(&key).filter(|&(_, k)| *k == want).flat_map(|(t, _)| t.iter().copied()).collect();
         let (positions, normals, uvs, indices) = subset(&p.positions, &p.normals, &p.uvs, &tris);
-        Part {
-            name: format!("{}{suffix}", p.name),
-            material: format!("{}{suffix}", p.material),
+        let q = Part {
+            name: p.name.clone(),
+            material: p.material.clone(),
             donor_material: p.donor_material.clone(),
             textures: p.textures.clone(),
             positions,
@@ -8072,9 +8471,10 @@ fn glow_at_night(p: Part, opaque: &str, light: &Lighting) -> Vec<Part> {
             uvs,
             uv1: if p.uv1.is_empty() { vec![] } else { subset_values(&p.uv1, &tris) },
             indices,
-        }
+        };
+        finish(q, want)
     };
-    vec![glow(pick(true, "")), pick(false, OPEN_SUFFIX)]
+    groups.iter().map(|&g| pick(g)).collect()
 }
 
 /// The image followed by its mirror image along each of `axes` (S, T).
