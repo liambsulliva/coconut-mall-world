@@ -1414,8 +1414,8 @@ fn build_collision(args: &[String]) -> Result<Walls> {
         None => None,
     };
     // The curved outer wall of each spiral ramp is the Wii's road from the ramp's top to its foot,
-    // and karts ride up it as it is. A floor that reaches onto it joins the route far round the
-    // lap, but it's the ramp, not a shortcut, and the drawn wall gets no collision of its own.
+    // and karts ride up it as it is. The drawn wall gets no collision of its own, so none lies
+    // over the Wii's curve.
     let halfpipes = match (&model, parsed_kmp.as_ref().filter(|_| wii_rails)) {
         (Some(m), Some(k)) => rails::spirals(&rails::triangles(m), k),
         _ => vec![],
@@ -1459,7 +1459,7 @@ fn build_collision(args: &[String]) -> Result<Walls> {
         (Some(b), Some(r)) => {
             let reach = reach::Reach::new(&kcl_tris, r, |i| !cut.contains(&i) && solid_floor(&kcl_tris[i]), |p, q| b.walled(p, q).is_some());
             let mut strays = reach.strays(r);
-            strays.retain(|i, _| !dividers.contains(i) && !kcl_tris[*i].v.iter().any(|&p| halfpipes.iter().any(|h| h.on_halfpipe(p))));
+            strays.retain(|i, _| !dividers.contains(i));
             let lost = clearance.as_ref().map_or_else(Default::default, |c| lost_floors(&kcl_tris, rescue.iter().chain(&to_cut).copied(), c, &reach, r, |p| b.is_off_past_rails(p)));
             // Where a floor behind a chevron drives back to the route with the chevron walls still
             // standing: a plaza open round the chevron row joins nearby, while a walled corridor
@@ -4191,19 +4191,32 @@ mod tests {
     }
 
     /// Every route coin (`rails::route_coins`) hangs `rails::COIN_LIFT` over a rail's ride path
-    /// or over floor a kart drives on, never pickup ground, with no wall within half a metre, and
-    /// the course carries no more than `rails::MAX_COURSE_COINS` coins with the halfpipes'.
+    /// or over floor a kart drives on, never pickup ground, with no wall within half a metre. The
+    /// coins spread out the way shipped courses lay them (tmp/t5/coin-study.md): each route coin
+    /// stands at least `rails::COIN_STEP` from every other coin, and the course carries between 12
+    /// coins per km of its racing line (the shipped 25th percentile) and `rails::coin_budget`.
     #[test]
     fn route_coins_hang_over_track_or_a_rail() {
         let Some(s) = stage_build() else { return };
         let dir = wii_course_dir().unwrap();
         let kcl_tris = kcl::parse(&fs::read(dir.join("course.kcl")).unwrap()).unwrap();
         let model = brres::load(&fs::read(dir.join("course_model.brres")).unwrap()).unwrap();
-        let halfpipe: usize = rails::spirals(&rails::triangles(&model), &s.kmp).iter().flat_map(rails::Spiral::pickups).filter(|(kind, _)| *kind == rails::Pickup::Coins).map(|(_, at)| at.len()).sum();
-        let lines = rails::route_coins(&s.kmp, &kcl_tris, &s.rails, &s.pose, halfpipe);
-        let total = halfpipe + lines.iter().map(|l| l.coins.len()).sum::<usize>();
-        println!("{halfpipe} halfpipe coins, {} route lines, {total} coins in all: {:?}", lines.len(), lines.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
-        assert!(lines.len() >= 8 && total <= rails::MAX_COURSE_COINS, "{} lines, {total} coins", lines.len());
+        let halfpipe: Vec<[f64; 3]> = rails::spirals(&rails::triangles(&model), &s.kmp)
+            .iter()
+            .flat_map(rails::Spiral::pickups)
+            .filter(|(kind, _)| *kind == rails::Pickup::Coins)
+            .flat_map(|(_, at)| at.into_iter().map(|p| s.pose.world(p)))
+            .collect();
+        let lines = rails::route_coins(&s.kmp, &kcl_tris, &s.rails, &s.pose, &halfpipe);
+        let route: Vec<[f64; 3]> = lines.iter().flat_map(|l| l.coins.iter().copied()).collect();
+        let (total, budget) = (halfpipe.len() + route.len(), rails::coin_budget(&s.kmp));
+        let least = (budget as f64 * 12.0 / rails::COINS_PER_KM).ceil() as usize;
+        println!("{} halfpipe coins, {} route coins, {total} in all ({least} to {budget}): {:?}", halfpipe.len(), route.len(), lines.iter().map(|l| l.label.as_str()).collect::<Vec<_>>());
+        assert!((least..=budget).contains(&total), "{total} coins, not {least} to {budget}");
+        for (n, &c) in route.iter().enumerate() {
+            let gap = halfpipe.iter().chain(&route[..n]).map(|&q| dot3(sub3(c, q), sub3(c, q)).sqrt()).fold(f64::INFINITY, f64::min);
+            assert!(gap >= rails::COIN_STEP * 0.99, "the coin at {c:.1?} stands {gap:.1} m from another");
+        }
         let ride: Vec<[f64; 3]> = rails::ride_lines(&s.rails, &s.pose).into_iter().flatten().map(|(p, _)| p).collect();
         let grid = TriGrid::new(&s.built);
         for l in &lines {

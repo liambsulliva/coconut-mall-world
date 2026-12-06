@@ -1012,9 +1012,8 @@ impl Spiral {
     }
 
     /// The pickups over the halfpipe, every `PICKUP_STEP` along the lip in race order, starting
-    /// with an item box and then a short line of coins, by turns: level with the lip and
+    /// with an item box and then a single coin, by turns: level with the lip and
     /// `PICKUP_IN` in from it towards the axis, where a kart that rides up the wall reaches the top.
-    /// Each coin line runs along the lip, its coins `COIN_GAP` apart.
     pub fn pickups(&self) -> Vec<(Pickup, Vec<V3>)> {
         let mut chain = self.outer.clone();
         if !self.leaves_at_foot() {
@@ -1025,21 +1024,13 @@ impl Spiral {
             return vec![];
         }
         let over = |s: f64| {
-            let (lip, next) = point_along(&chain, s);
-            let d = sub(chain[next.min(chain.len() - 1)], chain[next - 1]);
+            let lip = point_along(&chain, s).0;
             let inward = unit([self.axis[0] - lip[0], 0.0, self.axis[1] - lip[2]]);
-            (add(lip, mul(inward, PICKUP_IN / SCALE)), unit([d[0], 0.0, d[2]]))
+            add(lip, mul(inward, PICKUP_IN / SCALE))
         };
         let n = ((total * SCALE - PICKUP_STEP) / PICKUP_STEP).floor() as usize;
         (1..=n)
-            .map(|i| {
-                let (at, along) = over(i as f64 * PICKUP_STEP / SCALE);
-                if i % 2 == 1 {
-                    (Pickup::ItemBox, vec![at])
-                } else {
-                    (Pickup::Coins, (0..COINS).map(|c| add(at, mul(along, (c as f64 - (COINS - 1) as f64 / 2.0) * COIN_GAP / SCALE))).collect())
-                }
-            })
+            .map(|i| (if i % 2 == 1 { Pickup::ItemBox } else { Pickup::Coins }, vec![over(i as f64 * PICKUP_STEP / SCALE)]))
             .collect()
     }
 }
@@ -1068,25 +1059,27 @@ impl Pickup {
 pub const PICKUP_STEP: f64 = 25.0;
 /// How far in from the lip, in metres, the pickups hang.
 pub const PICKUP_IN: f64 = 1.0;
-/// How many coins a line has, and how far apart they are, in metres.
-const COINS: usize = 3;
-const COIN_GAP: f64 = 2.0;
-
+/// How far apart coins stand, in metres: the median step between coins in lap order in shipped
+/// race files, where nearly 9 in 10 coins hang alone.
+pub const COIN_STEP: f64 = 12.0;
+/// The most coins in a breadcrumb trail along a side path, each `COIN_STEP` on from the last.
+const TRAIL: usize = 3;
+/// The most coins a course carries per km of its racing line: the shipped 75th percentile.
+pub const COINS_PER_KM: f64 = 21.0;
 /// How high the coin actor stands over the floor or ride path it marks, in metres: the shipped
 /// coin's `BancTransOffset`, which a placement written straight to `Translate` doesn't get.
 pub const COIN_LIFT: f64 = 1.2;
-/// The most coins the course carries, halfpipe lines and route lines together. Shipped race
-/// files carry 12 to 79, all but a few under 50; Donkey Kong carries 64.
-pub const MAX_COURSE_COINS: usize = 64;
-/// How long, in metres, a side path must run to get a coin line, and how near the racing line in
-/// plan and in height a path runs as one of its lanes rather than a way of its own.
+/// How long, in metres, a side path must run to get coins, and how near the racing line in plan
+/// and in height a path runs as one of its lanes rather than a way of its own.
 const SIDE_PATH_MIN: f64 = 20.0;
 const LANE_GAP: f64 = 4.0;
 const LANE_RISE: f64 = 3.0;
 /// How near a wall or other upright face a coin may hang, in metres.
 const COIN_ROOM: f64 = 0.6;
+/// The least a rail's ride line turns at a joint, in degrees, for its coin to hang there.
+const JOINT_TURN: f64 = 15.0;
 
-/// One line of coins off the racing line, with what it rewards.
+/// Coins off the racing line, with what they reward.
 #[derive(Clone, Debug)]
 pub struct CoinLine {
     pub label: String,
@@ -1094,16 +1087,43 @@ pub struct CoinLine {
     pub coins: Vec<V3>,
 }
 
-/// The coin lines that pull karts off the racing line, with `halfpipe` coins already placed:
-/// first a line on the middle of each escalator's, fountain loop's, inner spiral's and grassy
-/// ledge's ride line (one escalator rail each), `COIN_LIFT` over the ride path; then one in the
-/// middle of each side path the enemy route takes, longest first, `COIN_LIFT` over its floor.
-/// A side path is an enemy route group off the shortest lap (`racing_line`) that runs
-/// `SIDE_PATH_MIN` or more and isn't one of the racing line's lanes. Its line takes the first
-/// spot along it, from the middle out, where every coin hangs over solid floor that is track
-/// (`off_track`) with nothing upright within `COIN_ROOM`. Lines stop at `MAX_COURSE_COINS`.
-pub fn route_coins(k: &kmp::Kmp, kcl_tris: &[kcl::Triangle], rails: &[Rail], place: &Place, halfpipe: usize) -> Vec<CoinLine> {
+/// The most coins the course carries: `COINS_PER_KM` along the racing line (`racing_line`).
+pub fn coin_budget(k: &kmp::Kmp) -> usize {
+    let pts: Vec<V3> = k.rows("ENPT").iter().map(|r| kmp::vec3(r, "pos")).collect();
+    let groups = k.rows("ENPH");
+    let line: Vec<V3> = racing_line(k).into_iter().flat_map(|g| {
+        let (s, n) = (groups[g]["start"][0] as usize, groups[g]["length"][0] as usize);
+        pts[s..(s + n).min(pts.len())].to_vec()
+    }).collect();
+    (length(&line) * SCALE / 1000.0 * COINS_PER_KM).floor() as usize
+}
+
+/// Single coins that pull karts off the racing line, as breadcrumbs the way shipped courses lay
+/// them, each at least `COIN_STEP` from every other coin and from those `placed` already (the
+/// halfpipes'). First one on each escalator, fountain loop, inner spiral and grassy ledge rail
+/// (one escalator rail each), `COIN_LIFT` over its ride path at the joint where it turns most,
+/// or at its middle when it turns less than `JOINT_TURN` there. Then a trail of up to `TRAIL`
+/// coins, `COIN_STEP` apart from the middle out, along each side path the enemy route takes,
+/// longest first, `COIN_LIFT` over its floor. A side path is an enemy route group off the
+/// shortest lap (`racing_line`) that runs `SIDE_PATH_MIN` or more and isn't one of the racing
+/// line's lanes. A trail's coins each hang over solid floor that is track (`off_track`), with
+/// nothing upright within `COIN_ROOM`. Coins stop at `coin_budget`.
+pub fn route_coins(k: &kmp::Kmp, kcl_tris: &[kcl::Triangle], rails: &[Rail], place: &Place, placed: &[V3]) -> Vec<CoinLine> {
+    let budget = coin_budget(k);
+    let mut taken: Vec<V3> = placed.to_vec();
     let mut out: Vec<CoinLine> = vec![];
+    let mut keep = |label: String, coins: Vec<V3>, taken: &mut Vec<V3>| {
+        let coins: Vec<V3> = coins.into_iter().filter(|&c| {
+            let free = taken.len() < budget && taken.iter().all(|&q| dist(c, q) >= COIN_STEP);
+            if free {
+                taken.push(c);
+            }
+            free
+        }).collect();
+        if !coins.is_empty() {
+            out.push(CoinLine { label, coins });
+        }
+    };
     let mut escalators: Vec<&str> = vec![];
     for r in rails {
         if !matches!(r.kind, Kind::Escalator | Kind::Fountain | Kind::SpiralInner | Kind::Ledge) {
@@ -1117,27 +1137,25 @@ pub fn route_coins(k: &kmp::Kmp, kcl_tris: &[kcl::Triangle], rails: &[Rail], pla
             escalators.push(name);
         }
         let lines = ride_lines(std::slice::from_ref(r), place);
-        let Some(ride) = lines.iter().max_by_key(|l| l.len()).filter(|l| l.len() > 2 * COINS) else { continue };
-        // Along the ride path itself, so the line follows a curved rail.
+        let Some(ride) = lines.iter().max_by_key(|l| l.len()).filter(|l| l.len() > 4) else { continue };
         let path: Vec<V3> = ride.iter().map(|&(p, _)| p).collect();
-        let half = length(&path) / 2.0;
-        let coins = (0..COINS).map(|c| add(point_along(&path, half + (c as f64 - (COINS - 1) as f64 / 2.0) * COIN_GAP).0, [0.0, COIN_LIFT, 0.0])).collect();
-        out.push(CoinLine { label: r.label.clone(), coins });
+        // The turn at each ride point, between the ride path 2 m before it and 2 m after.
+        let turn = |i: usize| {
+            let (a, b) = (unit(sub(path[i], path[i.saturating_sub(2)])), unit(sub(path[(i + 2).min(path.len() - 1)], path[i])));
+            dot(a, b).clamp(-1.0, 1.0).acos().to_degrees()
+        };
+        let joint = (2..path.len() - 2).max_by(|&a, &b| turn(a).total_cmp(&turn(b))).filter(|&i| turn(i) >= JOINT_TURN);
+        let at = joint.map_or_else(|| point_along(&path, length(&path) / 2.0).0, |i| path[i]);
+        keep(r.label.clone(), vec![add(at, [0.0, COIN_LIFT, 0.0])], &mut taken);
     }
 
     let off = off_track(k, kcl_tris);
     let lift = COIN_LIFT / SCALE;
     let upright: Vec<&kcl::Triangle> = kcl_tris.iter().filter(|t| kcl::classify(t.flag).is_some() && up_share(&t.v) < 0.7).collect();
-    let spot = |at: V3, along: V3| -> Option<Vec<V3>> {
-        let coins: Vec<V3> = (0..COINS).map(|c| add(at, mul(along, (c as f64 - (COINS - 1) as f64 / 2.0) * COIN_GAP / SCALE))).collect();
-        coins
-            .iter()
-            .map(|&p| {
-                let y = kcl::floor_at(kcl_tris, p[0], p[2], p[1], LANE_RISE / SCALE)?;
-                let (floor, coin) = ([p[0], y, p[2]], [p[0], y + lift, p[2]]);
-                (!off(floor) && !upright.iter().any(|t| point_tri_dist(coin, &t.v) * SCALE < COIN_ROOM)).then_some(coin)
-            })
-            .collect()
+    let coin_over = |p: V3| -> Option<V3> {
+        let y = kcl::floor_at(kcl_tris, p[0], p[2], p[1], LANE_RISE / SCALE)?;
+        let (floor, coin) = ([p[0], y, p[2]], [p[0], y + lift, p[2]]);
+        (!off(floor) && !upright.iter().any(|t| point_tri_dist(coin, &t.v) * SCALE < COIN_ROOM)).then_some(coin)
     };
     let pts: Vec<V3> = k.rows("ENPT").iter().map(|r| kmp::vec3(r, "pos")).collect();
     let groups = k.rows("ENPH");
@@ -1159,17 +1177,13 @@ pub fn route_coins(k: &kmp::Kmp, kcl_tris: &[kcl::Triangle], rails: &[Rail], pla
     sides.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (len, g) in sides {
         let p = poly(g);
-        let found = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8].iter().find_map(|f| {
-            let (at, next) = point_along(&p, f * len / SCALE);
-            let along = unit([p[next.min(p.len() - 1)][0] - p[next - 1][0], 0.0, p[next.min(p.len() - 1)][2] - p[next - 1][2]]);
-            spot(at, along)
-        });
-        if let Some(coins) = found {
-            out.push(CoinLine { label: format!("enemy route group {g}"), coins: coins.into_iter().map(|c| place.world(c)).collect() });
-        }
+        let n = TRAIL.min((len / COIN_STEP).floor() as usize).max(1);
+        let trail: Vec<V3> = (0..n)
+            .filter_map(|c| coin_over(point_along(&p, (len / 2.0 + (c as f64 - (n - 1) as f64 / 2.0) * COIN_STEP) / SCALE).0))
+            .map(|c| place.world(c))
+            .collect();
+        keep(format!("enemy route group {g}"), trail, &mut taken);
     }
-    let room = MAX_COURSE_COINS.saturating_sub(halfpipe) / COINS;
-    out.truncate(room);
     out
 }
 
@@ -2561,8 +2575,8 @@ fn back_from_end(points: &[V3], back: f64) -> (V3, V3) {
 /// throw fits, and aims at the route point from `END_AIM` away and at most
 /// `END_AIM_DROP` down that needs the least turn, between `END_TURN`, or else the turn from
 /// `end_sweep` nearest the closest route point. The way there has no
-/// wall in it and lands on track all through `THROW_LANDING`. The wrench stands upright on its
-/// rail (`wrench_pose`), so a low rim such as a fountain's takes one as well as a balcony does.
+/// wall in it and lands on track all through `THROW_LANDING`. A low rim such as a fountain's
+/// takes one as well as a balcony does.
 /// An end in the floor, or the end of a closed ring, is no dead end.
 /// The walls include the drawn ones `Ground::with_stage` adds. A `dropped` end is a dead end
 /// whatever lies ahead (`spiral_drop`).
@@ -2730,22 +2744,23 @@ pub fn course_wrenches(model_path: &Path, k: &kmp::Kmp, rails: &[Rail]) -> Resul
 
 /// A wrench's rail and actor in world space: its rail's two points and their `Rotate`, where the
 /// actor stands, and how the actor turns. The rail climbs along the throw as the shipped ones
-/// do, but the actor stands upright on it: the shipped model lies along its local +Z from the
-/// hub to the jaw, so copying the rail's turn would lay it along the throw. The actor turns +Z
-/// to world up, jaw on top, with its flat face towards the throw.
+/// do. The shipped model runs along its local +Z from the hub to the jaw, and Liam wants it
+/// level, pointing out the way it throws a kart, so the actor gets its own turn
+/// (`outward_of`) rather than the rail's 25 degree climb.
 pub fn wrench_pose(w: &Wrench, place: &Place) -> ([V3; 2], [f32; 3], V3, [f32; 3]) {
     let a = place.world(w.at);
     let plan = unit(sub(place.world(add(w.at, w.dir)), a));
     let (climb, length) = (WRENCH_RAIL.1.to_radians(), WRENCH_RAIL.0);
     let dir = [plan[0] * climb.cos(), climb.sin(), plan[2] * climb.cos()];
     let actor = add(add(a, mul(dir, WRENCH_ACTOR.0)), mul(up_of(dir), -WRENCH_ACTOR.1));
-    ([a, add(a, mul(dir, length))], rotate_of(dir), actor, upright_of(plan))
+    ([a, add(a, mul(dir, length))], rotate_of(dir), actor, outward_of(plan))
 }
 
-/// Euler angles (`Rz * Ry * Rx`) that stand the wrench model's +Z straight up and turn its +Y
-/// face along `plan`, a heading in plan.
-fn upright_of(plan: V3) -> [f32; 3] {
-    [-std::f32::consts::FRAC_PI_2, (-plan[0]).atan2(-plan[2]) as f32, 0.0]
+/// Euler angles (`Rz * Ry * Rx`) that lay the wrench model's +Z level along `plan`, a heading
+/// in plan, with the jaw out at the far end. The model stands on its edge, its flat faces (+Y)
+/// turned to the sides, so the jaw opens in the upright plane along the throw.
+fn outward_of(plan: V3) -> [f32; 3] {
+    [plan[0].atan2(plan[2]) as f32, 0.0, std::f32::consts::FRAC_PI_2]
 }
 
 /// Each wrench's own `RailSlidePath`, numbered on from rail `first`.
@@ -3821,10 +3836,10 @@ pub fn build(romfs: &Path, brres_path: &Path, kmp_path: &Path, at: V3, yaw: f64,
     let pickups = if wii {
         let tris = triangles(&brres::load(&std::fs::read(brres_path)?)?);
         let mut pickups: Vec<(&'static str, V3)> = spirals(&tris, &k).iter().flat_map(Spiral::pickups).flat_map(|(kind, at)| at.into_iter().map(move |p| (kind.actor(), place.world(p)))).collect();
-        let halfpipe = pickups.iter().filter(|p| p.0 == Pickup::Coins.actor()).count();
+        let halfpipe: Vec<V3> = pickups.iter().filter(|p| p.0 == Pickup::Coins.actor()).map(|p| p.1).collect();
         let kcl_tris = kcl::parse(&std::fs::read(brres_path.with_file_name("course.kcl"))?)?;
-        for l in route_coins(&k, &kcl_tris, &rails, &place, halfpipe) {
-            println!("coins: a line of {} on {}", l.coins.len(), l.label);
+        for l in route_coins(&k, &kcl_tris, &rails, &place, &halfpipe) {
+            println!("coins: {} on {}", l.coins.len(), l.label);
             pickups.extend(l.coins.into_iter().map(|p| (Pickup::Coins.actor(), p)));
         }
         pickups
@@ -4182,10 +4197,11 @@ mod tests {
     /// it hands off: to the road (track straight on, or the rail ends in the floor), to another
     /// rail whose end lies within 2 m, or to Lakitu, where no heading at any spot `end_wrench`
     /// tries lands a throw on track (checked heading by heading, all the way round). Every
-    /// wrench stands like a "Y", as Liam drew it: the model's hub-to-jaw axis (+Z) within 2
-    /// degrees of straight up with the jaw on top, its flat face (+Y) level and towards the throw.
+    /// wrench points out the way it throws, as Liam drew it: the model's hub-to-jaw axis (+Z)
+    /// within 20 degrees of level and along the throw in plan, with its flat face (+Y) level,
+    /// so it neither stands up nor tips over.
     #[test]
-    fn every_dead_rail_end_has_an_upright_wrench() {
+    fn every_dead_rail_end_has_an_outward_wrench() {
         let Some(c) = course() else { return };
         let k = crate::kcl::parse(&std::fs::read(c.dir.join("course.kcl")).unwrap()).unwrap();
         let ground = Ground::new(&k);
@@ -4200,10 +4216,11 @@ mod tests {
         for w in &wrenches {
             let (_, _, _, rot) = wrench_pose(w, &place);
             let (jaw, face) = (euler_turn(rot, [0.0, 0.0, 1.0]), euler_turn(rot, [0.0, 1.0, 0.0]));
-            let tilt = jaw[1].clamp(-1.0, 1.0).acos().to_degrees();
+            let tilt = jaw[1].clamp(-1.0, 1.0).asin().to_degrees();
             let plan = unit(sub(place.world(add(w.at, w.dir)), place.world(w.at)));
-            assert!(tilt < 2.0, "{}: jaw {tilt:.1} deg off straight up", w.label);
-            assert!(face[1].abs() < 0.03 && dot(face, plan) > 0.999, "{}: face {face:?} not level towards the throw {plan:?}", w.label);
+            assert!(tilt.abs() < 20.0, "{}: jaw {tilt:.1} deg off level", w.label);
+            assert!(dot(unit([jaw[0], 0.0, jaw[2]]), plan) > 0.98, "{}: jaw {jaw:?} not out along the throw {plan:?}", w.label);
+            assert!(face[1].abs() < 0.03, "{}: face {face:?} tips over", w.label);
         }
         let ends: Vec<(&str, V3)> = rails.iter().filter(|r| !r.is_loop() && r.points.len() >= 2).flat_map(|r| [(r.label.as_str(), r.points[0]), (r.label.as_str(), r.points[r.points.len() - 1])]).collect();
         let mut iter = checks.iter();
@@ -4233,7 +4250,7 @@ mod tests {
                 lakitu.push(e.label.clone());
             }
         }
-        println!("{} upright wrenches; dead ends left to Lakitu, with no throw onto track: {lakitu:?}", wrenches.len());
+        println!("{} outward wrenches; dead ends left to Lakitu, with no throw onto track: {lakitu:?}", wrenches.len());
     }
 
     #[test]
@@ -4258,7 +4275,7 @@ mod tests {
         }
     }
 
-    /// Over each halfpipe hang an item box, then a line of coins, by turns, from the first in race
+    /// Over each halfpipe hang an item box, then a single coin, by turns, from the first in race
     /// order, level with the halfpipe's top and `PICKUP_IN` in from it, over a point on the
     /// halfpipe.
     #[test]
@@ -4270,7 +4287,7 @@ mod tests {
             let r = |q: V3| (q[0] - s.axis[0]).hypot(q[2] - s.axis[1]);
             for (n, (kind, at)) in picks.iter().enumerate() {
                 assert_eq!(*kind, if n % 2 == 0 { Pickup::ItemBox } else { Pickup::Coins }, "spiral {i} pickup {n}");
-                assert_eq!(at.len(), if *kind == Pickup::Coins { COINS } else { 1 });
+                assert_eq!(at.len(), 1, "spiral {i} pickup {n}");
                 for &p in at {
                     let lip = s.lip_at(p).unwrap_or_else(|| panic!("spiral {i} pickup {n} past the halfpipe's ends"));
                     let (up, inward) = ((p[1] - lip[1]) * SCALE, (r(lip) - r(p)) * SCALE);
